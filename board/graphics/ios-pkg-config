@@ -1,0 +1,4 @@
+#!/bin/bash
+export PKG_CONFIG_LIBDIR=/nonexistent
+export PKG_CONFIG_PATH=
+exec /usr/bin/pkg-config "$@"

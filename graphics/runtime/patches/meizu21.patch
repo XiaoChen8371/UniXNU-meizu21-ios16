@@ -1,0 +1,111 @@
+diff -u a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -296,10 +296,11 @@
+ 
+ /// The flags of the memory type Shared storage lives in: memory the host maps and reads at the
+ /// speed of its own memory.
++// Meizu 21 (D406): Turnip over the NativeAdreno kernel offers no cached host-visible type (the GPU's own objects are write-combined for the
++// CPU); Shared storage takes the coherent type, as the previous runtime did here. The first type with the flags is chosen, so a driver that
++// has a cached type first keeps using it.
+ pub(crate) const SHARED_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+-    vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
+-        | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw()
+-        | vk::MemoryPropertyFlags::HOST_CACHED.as_raw(),
++    vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw() | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
+ );
+ 
+ /// The flags of the memory type the parameter ring lives in: memory the GPU reads at its own speed
+diff -u a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1379,11 +1379,31 @@
+         let format = |t: Option<&crate::pass::Target>| {
+             t.map_or(vk::Format::UNDEFINED, |t| t.attachment.format)
+         };
+-        fixed.colors.len() == pass.colors.len()
++        let fits = fixed.colors.len() == pass.colors.len()
+             && (fixed.colors.iter().zip(&pass.colors)).all(|(&f, t)| f == format(t.as_ref()))
+             && fixed.depth == format(pass.depth.as_ref())
+             && fixed.stencil == format(pass.stencil.as_ref())
+-            && fixed.samples == pass.samples
++            && fixed.samples == pass.samples;
++        if !fits {
++            let own: Vec<i32> = fixed.colors.iter().map(|f| f.as_raw()).collect();
++            let colors: Vec<i32> = pass
++                .colors
++                .iter()
++                .map(|t| format(t.as_ref()).as_raw())
++                .collect();
++            meizu_note(&format!(
++                "D414 pipe {:?} d {} s {} n {} pass {:?} d {} s {} n {}",
++                own,
++                fixed.depth.as_raw(),
++                fixed.stencil.as_raw(),
++                fixed.samples.as_raw(),
++                colors,
++                format(pass.depth.as_ref()).as_raw(),
++                format(pass.stencil.as_ref()).as_raw(),
++                pass.samples.as_raw()
++            ));
++        }
++        fits
+     }
+ 
+     /// A `VkPipeline` of the content for draws of the class of `topology`, a list topology, under
+@@ -1677,3 +1697,37 @@
+         Arc::as_ptr(&object.inner) as *const () as usize
+     }
+ }
++
++/// Meizu21 D414: a line in the kernel log, for the first eight of a process.
++fn meizu_note(text: &str) {
++    #[cfg(target_vendor = "apple")]
++    {
++        use std::ffi::{c_char, c_int, c_void};
++        use std::sync::atomic::{AtomicU32, Ordering};
++        unsafe extern "C" {
++            fn sysctlbyname(
++                name: *const c_char,
++                old: *mut c_void,
++                old_len: *mut usize,
++                new: *mut c_void,
++                new_len: usize,
++            ) -> c_int;
++        }
++        static SAID: AtomicU32 = AtomicU32::new(0);
++        if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
++            let text = &text.as_bytes()[..text.len().min(230)];
++            // SAFETY: the name is a C string and the new value is `text.len()` readable bytes.
++            unsafe {
++                sysctlbyname(
++                    c"kern.meizu_ui_log".as_ptr(),
++                    std::ptr::null_mut(),
++                    std::ptr::null_mut(),
++                    text.as_ptr().cast_mut().cast(),
++                    text.len(),
++                );
++            }
++        }
++    }
++    #[cfg(not(target_vendor = "apple"))]
++    let _ = text;
++}
+diff -u a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -5481,7 +5481,13 @@
+         layers: u32,
+     ) -> Result<Attachment, Error> {
+         let d = &self.object().descriptor;
+-        if !d.usage.is_empty() && !d.usage.contains(TextureUsage::RENDER_TARGET) {
++        // Meizu21 D413: widgets render into one-sample colour textures declared without
++        // `RenderTarget`; Metal outside validation draws them, so does an image that has the usage.
++        let renders = self
++            .object()
++            .image_of()
++            .is_some_and(|image| image.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
++        if !renders && !d.usage.is_empty() && !d.usage.contains(TextureUsage::RENDER_TARGET) {
+             return Err(Error::Refused(Refusal::AttachmentUsage {
+                 pixel_format: d.pixel_format,
+             }));

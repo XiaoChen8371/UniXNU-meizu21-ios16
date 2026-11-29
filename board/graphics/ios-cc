@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+import sys,os
+args=sys.argv[1:]
+compile_only=any(a in args for a in ('-c','-E','-S','--version','-v','-dM'))
+cmd=['/usr/bin/clang-18','-target','arm64-apple-ios16.5']
+if not compile_only:cmd+=['--ld-path=@MEIZU21_ROOT@/sources/hakios-reference/xnu-deps/host/bin/ld64']
+os.execv(cmd[0],cmd+args)

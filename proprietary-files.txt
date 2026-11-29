@@ -1,0 +1,43 @@
+# Required private inputs: relative path (under the assembled workspace) | source | SHA-256 | consumer
+# None of these files, nor anything generated from them, may be committed or redistributed.
+# board/tools/make-private-inputs.py checks every hash below before it writes the generated inputs.
+
+# Apple
+inputs/iPhone10,3,iPhone10,6_16.5_20F66_Restore.ipsw | Apple iPhone X restore image, iOS 16.5 (20F66) | (your copy) | root volume, system resources, shaders, plug-in volume
+toolchains/theos/sdks/iPhoneOS16.5.sdk | Xcode iPhoneOS 16.5 SDK | (your copy) | Metal plug-in, audio plug-in, runtime, compat library
+
+# Phone's own firmware (Flyme 12.6.0.0A, /vendor/firmware and boot-chain partitions of your device)
+inputs/stock-flyme-12.6.0.0A/vendor-firmware/gmu_gen70900.bin | phone /vendor/firmware | 9685f62c42543befcaee68d25355e16bf55cdb0d573bddcc9f6633f59eec3f72 | Meizu21GmuFirmwareImage.h
+inputs/stock-flyme-12.6.0.0A/vendor-firmware/gen70900_sqe.fw | phone /vendor/firmware | f756bafe5f69a87161c7c53385386374a791861a574c244e845baba677993842 | Meizu21CpFirmwareImages.h
+inputs/stock-flyme-12.6.0.0A/vendor-firmware/gen70900_aqe.fw | phone /vendor/firmware | 25237c161d727b8ea92b4beb837a31651b44ea78bfc34d95672af8f346a45825 | Meizu21CpFirmwareImages.h
+inputs/stock-flyme-12.6.0.0A/vendor-firmware/gen70900_zap.mbn | phone /vendor/firmware | 708678531be893356bec70c7a75ccd4a85215378ecd7017564a16b3a325fab52 | MeizuZapAssets.h
+inputs/stock-flyme-12.6.0.0A/vendor-firmware/haptic_config.bin | phone /vendor/firmware | 7cc9d827002e25d77fc111e499a8cfaf24ac25c7ab94c59e0cddd537eaf855f8 | MeizuHapticData.h
+inputs/stock-flyme-12.6.0.0A/vendor-firmware/100_Haptic.bin | phone /vendor/firmware | a24a71ca7976194427fdf9aa81896072cea9461be1f52c8ca34c79296133df72 | MeizuHapticData.h
+inputs/stock-flyme-12.6.0.0A/vendor-firmware/101_Haptic.bin | phone /vendor/firmware | 02e64290c9c7ad7194f28044191219d17072f7ec22201489932461d273174937 | MeizuHapticData.h
+inputs/stock-flyme-12.6.0.0A/{abl,uefi,imagefv,aop_config,devcfg,qupfw}_b.img, uefiplat.cfg | phone partitions (slot b) | see manifest.json of your dump | prepare-stock-io.py, build-menu-firmware.py
+inputs/vendor-amp/m2461-cs35l43-dsp1-spk-prot.wmfw | phone /vendor/firmware | bcddaf83e276b49815eeed283e8aacdd30a819447122a27d118445c5c97d21e7 | MeizuAmpFw.h
+inputs/vendor-amp/SPK-m2461-cs35l43-dsp1-spk-prot.bin | phone /vendor/firmware | 8b65642332075f2c582f000f0b9051ac08543f606def5633381728b79982893d | MeizuAmpFw.h
+inputs/vendor-amp/RCV-m2461-cs35l43-dsp1-spk-prot.bin | phone /vendor/firmware | ffd4fee1842dcbb4580e8236a8df6836496a37ca89b4eb73dbaf663bd3972411 | MeizuAmpFw.h
+inputs/vendor-amp/SPK-m2461-cs35l43-delta-music-spk-prot.bin | phone /vendor/firmware | 13b0d6120e1c5c0250b90d34833808dc0af1b8f5d3bc792f50737643114a2597 | MeizuAmpFw.h
+inputs/vendor-amp/RCV-m2461-cs35l43-delta-music-spk-prot.bin | phone /vendor/firmware | c94b21d44358a5a19ca56ac7efc2140e598418741e4237d28059b18fc3220d8a | MeizuAmpFw.h
+
+# linux-firmware (Qualcomm redistributable)
+inputs/bt-firmware/hmtbtfw20.tlv | linux-firmware qca/ | f1c00f4640a5c4e5dc36a2574d3d1d0afcfd1ab58a84f217dce4b1bb73cba981 | MeizuBtFw.h
+inputs/bt-firmware/hmtnv20.bin | linux-firmware qca/ | c26b340bbc8b617304610c774627ac4879194705eea7a7c7b13e3593903befd9 | MeizuBtFw.h
+inputs/wifi-fw/ath12k/amss.bin | linux-firmware ath12k/WCN7850/hw2.0 (WLAN.HMT.1.1.c7-00108) | 43aadfd3df887f27de74020273aee484bac6a31dd53068f91baf2a9b094d6a68 | wifi-fw-boot.img
+inputs/wifi-fw/ath12k/m3.bin | linux-firmware ath12k/WCN7850/hw2.0 | 0e72f44df7defc269fe92dcea25d4d409046c04b77d41c510c52879b3dfc1055 | wifi-fw-boot.img
+inputs/wifi-fw/ath12k/board-2.bin | linux-firmware ath12k/WCN7850/hw2.0 | 6a98237c743d864773a547e81e23f0c6dc721dcd7331926bee7381e2152e00fd | wifi-fw-boot.img
+inputs/wifi-fw/ath12k/bdf_ref.bin | reference board data (development extraction) | 4e865a00e1331d6f5ebe8aa75cc5e56ea7ddd06bf6c44d0d72477284957b77de | wifi-fw-boot.img
+inputs/wifi-fw/ath12k/bdf255.bin | board data for this board id (development extraction) | d4f92e9f11bc530d7287f346b96ad3f7e56e6ad6c12f2a0977b267a0ee274a6a | wifi-fw-boot.img
+inputs/wifi-fw/ath12k/regdb255.bin | regulatory database for this board id (development extraction) | ada3f31b2e57af3e7a9afd3eab7b26a8067a0132cbad3212e02bb3f1f218c459 | wifi-fw-boot.img
+inputs/wifi-fw/ath12k/Notice.txt, VERSION.txt, SHA256SUMS | linux-firmware notices that travel with the files | 515bf4c9…, 4db1b1ac…, f15d226b… | wifi-fw-boot.img
+
+# Generated (written by make-private-inputs.py into the workspace; never commit)
+#   native/xnu-meizu21/iokit/Kernel/meizu21-ufs-root/{Meizu21GmuFirmwareImage.h,Meizu21CpFirmwareImages.h,MeizuZapAssets.h,MeizuHapticData.h,MeizuAmpFw.h}
+#   native/xnu-meizu21/iokit/Kernel/arm/MeizuBtFw.h
+#   native/xnu-meizu21/iokit/Kernel/meizu21-ufs-root/battery/wifi-fw-boot.img   (17 MiB FAT16, label WIFIFW, files under ath12k/)
+#   native/meizu21/components/MeizuZapAssets.h
+#
+# Known gap: native/xnu-meizu21/iokit/Kernel/meizu21-ufs-root/GpuZapAssets.h (legacy zap path, included through
+# GpuZapLoad.h by Meizu21GpuNativeGfx.inc) was made by an earlier script that is not preserved. Its segment bytes equal
+# MeizuZapAssets.h; its 4044-byte metadata differs. Development tree copy: sha256 8c1841428ea3e0b5e03624d2de21959825c7adaa719ae6fb6719639ca4fe08f4.

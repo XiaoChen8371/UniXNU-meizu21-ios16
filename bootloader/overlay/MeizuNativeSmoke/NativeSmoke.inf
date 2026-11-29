@@ -1,0 +1,23 @@
+[Defines]
+ INF_VERSION = 0x00010019
+ BASE_NAME = MeizuNativeSmoke
+ FILE_GUID = 26DA21A1-30A6-4D93-8872-FA8A4F644162
+ MODULE_TYPE = UEFI_APPLICATION
+ VERSION_STRING = 0.1
+ ENTRY_POINT = NativeSmokeEntry
+[Sources]
+ NativeSmoke.c
+[Packages]
+ MdePkg/MdePkg.dec
+ UniXNUPkg/UniXNUPkg.dec
+[LibraryClasses]
+ BaseMemoryLib
+ DevicePathLib
+ MemoryAllocationLib
+ UefiBootServicesTableLib
+ UefiApplicationEntryPoint
+ UefiLib
+[Protocols]
+ gUniXNULoaderProtocolGuid
+ gEfiLoadedImageProtocolGuid
+ gEfiSimpleFileSystemProtocolGuid

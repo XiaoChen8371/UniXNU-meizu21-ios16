@@ -1,0 +1,218 @@
+schema_version = 1
+
+[device]
+name = "meizu21"
+soc = "SM8650"
+os_profile = "ios-16.5-20F66"
+summary = "Desktop, eight CPUs, UFS root and persistent Data, display, touch, Wi-Fi, Bluetooth, GPU submission and speaker; camera, modem and sensors pending"
+
+[[area]]
+id = "configuration"
+status = "implemented"
+components = []
+paths = ["board.toml", "sources.lock.json", "scripts/assemble.sh", "kernel/patches/**", "bootloader/patches/**", "graphics/*/patches/**", "external/**", ".gitignore"]
+inputs = ["Apple XNU 1b191cb5 (xnu-8796.141.3), UniXNU DarwinBoot 85332b31, UniXNU metal2vulkan 87a869f7, Mesa 85fda3b3, plus the third-party checkouts pinned in sources.lock.json."]
+configuration = ["Format 1 layout: each upstream component is a pinned revision, one patch (kernel/patches/meizu21.patch etc.) and an overlay directory of added files.", "scripts/assemble.sh fetches each pin, applies the patch and overlay and places the result at the workspace path the build scripts expect (native/<component>, sources/<name>)."]
+procedure = ["scripts/assemble.sh work", "Compare work/native/* with a reference tree with diff -rq to confirm the reconstruction."]
+findings = ["The build scripts expect one workspace root; machine paths are kept as @MEIZU21_ROOT@ and @IOS_ROOT_APFS@ placeholders in the repository and substituted at assembly time.", "On 2026-11-28 the assembled sources matched the development tree file by file, except for the removed vendor firmware headers, scripts of earlier versions and the substituted paths."]
+completion = ["assemble.sh resolves every pin from the network and applies every patch without fuzz; the reconstructed tree equals the development tree."]
+limits = ["The build is not driven by ./unixnu; no defconfig or patches/xnu/series exists yet.", "Mesa is fetched from the chromium mirror of freedesktop.org, which occasionally drops the TLS connection; assemble.sh retries."]
+next_action = ["Split kernel/patches/meizu21.patch into an ordered series by subsystem and express the board as a format 2 device repository."]
+evidence = [
+  { kind = "source", reference = "sources.lock.json", result = "Pins, patch and overlay of every component." },
+  { kind = "source", reference = "docs/building.md", result = "Assembly procedure and the file-by-file comparison result." },
+]
+
+[[area]]
+id = "firmware"
+status = "implemented"
+components = ["DarwinBoot"]
+paths = ["bootloader/**", "board/apply-darwinboot.py", "board/build-darwinboot.py", "board/build-native-boot.sh", "board/boot_avb.py", "scripts/build-menu-firmware.py", "scripts/prepare-stock-io.py", "external/uefi-meizu21-native.patch", "proprietary-files.txt"]
+inputs = ["Stock ABL and UEFI-stage partitions of the phone (Flyme 12.6.0.0A, slot b), DarwinBoot, the phone's FDT."]
+configuration = ["boot image fills the 96 MiB boot partition and carries its AVB footer (board/boot_avb.py).", "build-menu-firmware.py publishes every usable DRAM range of the FDT /memory node as Conventional memory."]
+procedure = ["bash build/build-release.sh (DarwinBoot, payload and boot image steps)", "fastboot flash boot_<current slot> boot.img"]
+findings = ["A boot image shorter than the partition leaves an old AVB footer behind; the bootloader then marks the slot unbootable and returns to fastboot (D23/D24).", "Publishing all DRAM raised the memory available to iOS from 6.2 GB to 11152 MiB (D229/D230).", "fastboot boot is not usable and the stock user-build fastbootd refuses fetch, so the stock boot image cannot be read back from the phone."]
+completion = ["The phone reaches the XNU console from boot_b on every boot."]
+limits = ["Only slot b of a 12 GB unit with Flyme 12.6.0.0A was tested."]
+next_action = ["Test slot a and the 16 GB / 512 GB variants."]
+evidence = [
+  { kind = "source", reference = "board/boot_avb.py", result = "96 MiB boot layout with AVB footer." },
+  { kind = "source", reference = "scripts/build-menu-firmware.py", result = "UEFI memory map from the FDT /memory node." },
+]
+
+[[area]]
+id = "cpu"
+status = "implemented"
+components = []
+paths = ["kernel/overlay/pexpert/arm/Meizu21SmpGic.*", "kernel/overlay/osfmk/arm64/**", "board/components/MeizuCpuTimer*"]
+inputs = ["SM8650 GICv3, ARM generic timer, eight cores in three clusters, EPSS frequency domains."]
+configuration = ["Eight CPUs online; powergate_latency = 30000 ns; EPSS governor with a touch boost."]
+procedure = ["Boot and read the per-CPU interrupt statistics (MEIZU21 IRQ) on the USB serial log."]
+findings = ["With powergate_latency unset, cpu_idle_latency was 0 and ml_delay_should_spin() always false, so every IODelay became a timer plus a block: about 157000 timer interrupts per 5 s on CPU2 (D285). Setting it fixed the storm (D286).", "Short delays then spun with WFE, but CPU1-7 had no timer event stream (CNTKCTL=0) and WFE could stall; machine_delay_until now yields and polls the counter (D287).", "CPU idle is WFI only; no PSCI CPU_SUSPEND is used."]
+completion = ["8/8 CPUs online; timer interrupt rate about 1.1-1.4 k/s with the screen off."]
+limits = ["No CPU power collapse; thermal sensor assignment and limits are borrowed from another board."]
+next_action = ["Implement PSCI CPU_SUSPEND for idle and replace the thermal data with this board's stock values."]
+evidence = [
+  { kind = "source", reference = "docs/fixes.md", result = "Timer storm and WFE stall analysis." },
+]
+
+[[area]]
+id = "memory"
+status = "implemented"
+components = []
+paths = ["kernel/overlay/osfmk/arm64/MeizuRam*", "board/components/MeizuRam*", "board/apply-ram.py"]
+inputs = ["FDT /memory and reserved-memory nodes, apps SMMU (SMMUv2) contexts for UFS, USB and PCIe."]
+configuration = ["All usable DRAM is published; Display Reserved holds three 10 MiB zero-copy slots."]
+procedure = ["Boot and read MEIZU MEMMAP / MEIZU MEM SUM on the USB serial log."]
+findings = ["The Display Reserved region leaves room for only three 10 MiB scan-out slots after the boot framebuffer; a fourth does not fit.", "Each DMA master needs its own SMMU translation context (Wi-Fi D126, USB D141)."]
+completion = ["iOS reports 11152 MiB on the 12 GB unit; UFS, USB and Wi-Fi DMA work through their SMMU contexts."]
+limits = ["Audio DSP shared memory has no SMMU match group yet."]
+next_action = ["Add the audio stream match group when the capture path is implemented."]
+evidence = [
+  { kind = "source", reference = "docs/notes/smmu.md", result = "SMMU context ownership notes." },
+]
+
+[[area]]
+id = "storage"
+status = "implemented"
+components = []
+paths = ["kernel/overlay/iokit/Kernel/meizu21-ufs-root/Meizu21Ufs*", "kernel/overlay/iokit/Kernel/meizu21-ufs-root/Meizu21Firmware*", "kernel/overlay/bsd/sweet_hfs/**", "kernel/overlay/bsd/miscfs/apfs/**", "board/components/MeizuApfsInit.c", "board/components/MeizuSystemImages.h", "board/apply-storage.py", "board/apply-system-root-images.py"]
+inputs = ["UFS host and GPT of the phone; userdata of at least 90 GB."]
+configuration = ["System volume at userdata+0: 4096-byte MZIOSR01 header (length, SHA-256) and APFS.", "Data volume at userdata+8 GiB: 64 GiB HFSX mounted on /private/var with mask 0755."]
+procedure = ["fastboot flash userdata system.img; fastboot flash userdata data.img (sparse, the second starts with an 8 GiB skip)."]
+findings = ["An empty System/Library/Caches directory in the root volume makes dyld give up the shared cache (launchd cannot find libSystem); process 1 creates the cryptex aliases there instead.", "Mounting the Data volume with mask 0 left its root mode 000 and crashed system services; mask 0755 fixed it (D382).", "Any root volume whose header length is within 256 MiB-60 GiB and 4096-aligned is accepted, so a new root image needs no new kernel (D378)."]
+completion = ["Data written in one boot is present after reboot (seed kept from an earlier boot, D383)."]
+limits = ["The scripts that produced the d34 root volume are not fully contained in this repository."]
+next_action = ["Add a reproducible root-volume build from the IPSW."]
+evidence = [
+  { kind = "source", reference = "board/components/MeizuApfsInit.c", result = "Process 1: cryptex aliases, Data mount, persistence check." },
+]
+
+[[area]]
+id = "display"
+status = "implemented"
+components = []
+paths = ["kernel/overlay/iokit/Kernel/arm/SweetFramebuffer*", "kernel/overlay/iokit/Kernel/arm/MeizuDisplay*","kernel/overlay/osfmk/console/**", "board/components/MeizuDisplay*", "board/components/MeizuBacklight*"]
+inputs = ["DPU, DSI, DSC, M2461 OLED panel (1080x2340, 120 Hz), backlight."]
+configuration = ["Scan-out pitch 4320 everywhere (firmware, framebuffer, console).", "Direct flip (zero copy) from 60 s after boot; panel sleep 30 s after screen off (DCS 0x28/0x10, wake 0x11/0x29)."]
+procedure = ["Boot; serial 'screen off|on', 'panelsleep N'; read the panel power mode (0x9f on, 0x08 asleep)."]
+findings = ["The stripes were a DSC PPS out of step with the encoder; resending a PPS rebuilt from the encoder registers fixed them (D105-D107).", "Reporting a swap complete before the flush latches lets the compositor draw into the surface still on screen (flicker); the zero-copy guard waits for scan-out to leave a buffer before rendering into it (D403).", "Enabling zero copy at boot caused a reboot loop (D394); it starts 60 s after boot."]
+completion = ["No stripes, no flicker (rewrite checks 0), wake without a stale frame, panel power mode readback correct."]
+limits = ["About 100 fps in typical scrolling, not a steady 120."]
+next_action = ["Reduce compositor pass count and latch wait to reach 120 fps."]
+evidence = [
+  { kind = "source", reference = "docs/fixes.md", result = "Stripe, flicker and console pitch fixes." },
+]
+
+[[area]]
+id = "input"
+status = "implemented"
+components = []
+paths = ["kernel/overlay/iokit/Kernel/meizu21-ufs-root/MeizuGoodix*", "kernel/overlay/iokit/Kernel/arm/hid/**", "board/components/MeizuGoodixTouch/**", "board/components/MeizuKeys.inc", "board/touch-board.json"]
+inputs = ["Goodix Berlin-D touch controller on GPIO-emulated SPI, PMIC/TLMM power and volume keys."]
+configuration = ["Idle touch poll reads one status byte (24 ms idle, 25 ms / 100 ms with the screen off)."]
+procedure = ["Boot; touch and keys; tap to wake."]
+findings = ["Reading the full 98-byte frame every 6 ms cost about 40% of a core; a one-byte status read first removed it (D289).", "The screen-off filter swallowed the lift of a finger pressed before screen off, so iOS kept seeing a held finger and ignored all later touches; only touches that begin while the screen is off are dropped now (D438)."]
+completion = ["Full-screen touch with paired down/up events, gestures, keys and tap to wake."]
+limits = ["No proximity or lift-to-wake (needs the ADSP sensor service)."]
+next_action = ["Bring up the sensor hub for proximity."]
+evidence = [
+  { kind = "source", reference = "docs/fixes.md", result = "Touch CPU cost and lock-screen touch fixes." },
+]
+
+[[area]]
+id = "gpu"
+status = "implemented"
+components = ["Adreno740", "AdrenoMetal", "AdrenoFirmware"]
+paths = ["kernel/overlay/iokit/Kernel/meizu21-ufs-root/Adreno740/**", "kernel/overlay/iokit/Kernel/meizu21-ufs-root/MeizuGpu*", "kernel/overlay/iokit/Kernel/meizu21-ufs-root/vendor/**", "board/graphics/**", "board/components/MeizuGpu*", "graphics/**", "scripts/build-rust-bridge-v2.sh"]
+inputs = ["Adreno 750 (gen 7.9), GMU, SQE/AQE microcode and zap shader from the phone's /vendor/firmware."]
+configuration = ["32 GPU client slots sharing kernel-placed address windows; the render server owns 0x80000000-0xB0000000.", "IFPC (HFI feature 9, hysteresis 0x1680) from 120 s uptime; OOB vote released after 50 ms idle."]
+procedure = ["bash build/build-release.sh (runtime, bridge, plug-in, Turnip)", "Boot; serial 'bench 8 label' once per boot."]
+findings = ["metal2vulkan v2 reported a 512-byte linear texture alignment; the 4352-byte surfaces failed it and Core Animation drew nothing until the frontend reported 16 again (D410).", "With native presentation off, the runtime signalled scheduled before vkQueueSubmit and flips overtook submissions (D412).", "chronod renders into two-plane RGB8_444_2P surfaces; an RGBA8 copy is rendered and written back to both planes (D415/D416)."]
+completion = ["Desktop, Settings, Safari, Photos editing and widgets render through the GPU; GX power-off confirmed by GFX_PWR_CLK_STATUS."]
+limits = ["A poisoned submit queue (DeviceLost) never recovers.", "Some WebGL extensions are missing; full Metal 3 coverage is not verified."]
+next_action = ["Add a recovery path after GPU poison."]
+evidence = [
+  { kind = "source", reference = "docs/fixes.md", result = "GPU, Metal and zero-copy fixes." },
+  { kind = "source", reference = "board/checks/air_reflection_test.cpp", result = "Host test of the AIR reflection parser (ASan/UBSan)." },
+]
+
+[[area]]
+id = "network"
+status = "implemented"
+components = ["Ath12kWifi"]
+paths = ["external/Ath12kWifi.patch", "board/build-ath12k-module.sh", "board/build-ath12k-objects.py", "board/build-supplicant-ios16.py", "kernel/overlay/iokit/Kernel/arm/MeizuAth12k*", "kernel/overlay/iokit/Kernel/arm/MeizuBt*", "kernel/overlay/bsd/skywalk/**"]
+inputs = ["WCN7850 over PCIe (Wi-Fi) and GENI UART (Bluetooth); linux-firmware WCN7850 files."]
+configuration = ["Ath12kWifi linked into the kernel as one module; wpa_supplicant 2.12 for iOS 16.5 started by process 1.", "Bluetooth UART at 3 Mbps; Skywalk kpipe UART nexus for bluetoothd."]
+procedure = ["Join from Settings or serial 'join \"ssid\" password' (never echoed or logged)."]
+findings = ["A hand-written driver reached WMI READY, scan completion and the HTT handshake yet received 0 frames; the Ath12kWifi port scanned 27-35 networks at its first run (D192).", "After 11d set CN, ath12k_regd_update used only 6 GHz rules for the high band of a 6 GHz-capable chip, leaving 2402-2482 MHz; counting the 5 GHz rules restored 5 GHz (D401).", "BlueTool runs its override scripts only for ReleaseType Vendor/Internal; a kernel redirect of SystemVersion.plist for BlueTool and bluetoothd works, a union over CoreServices hangs the boot (D263/D264)."]
+completion = ["Scan, WPA2, DHCP, DNS and browsing; bluetoothd up, headset A2DP playback."]
+limits = ["known-networks.plist is never written, so a password may be needed again after reboot.", "Bluetooth vendor commands get synthetic replies; no AWDL/AirDrop; no modem."]
+next_action = ["Find why wifid does not persist known networks (possibly the setup-not-completed filter)."]
+evidence = [
+  { kind = "source", reference = "docs/notes/wifi.md", result = "Wi-Fi bring-up notes D149-D199." },
+]
+
+[[area]]
+id = "audio"
+status = "implemented"
+components = []
+paths = ["board/audio/**", "kernel/overlay/iokit/Kernel/meizu21-ufs-root/MeizuAmp*", "kernel/overlay/iokit/Kernel/meizu21-ufs-root/battery/Meizu21Gpr*", "kernel/overlay/iokit/Kernel/meizu21-ufs-root/MeizuHaptic*", "board/gen-haptic-data.py", "board/checks/au_process_test.py"]
+inputs = ["ADSP (GLINK, GPR, APM, PRM), two CS35L43 amplifiers at I2C 0x40/0x41, RT6010 haptics, stock amplifier firmware and tunings."]
+configuration = ["CoreAudio HAL plug-in (MeizuAudio.driver) feeds a kernel ring buffer to the DSP; amplifier firmware runs (HALO 2)."]
+procedure = ["Play system sounds or music; the kernel logs MEIZU AUDIO statistics every 2 s."]
+findings = ["The amplifiers are CS35L43 but were configured with Linux cs35l41 errata, OTP unpacking and boost values; using the stock CS35L43 values made the speaker louder (D430).", "A limiter rewritten for the firmware-less fallback (D428) had no effect because every captured stream used the firmware path."]
+completion = ["Speaker output with acceptable quality; microphone capture."]
+limits = ["Speaker quality is poor for an unknown reason; no microphone."]
+next_action = ["Compare HAL input and DSP-bound samples spectrally without producing sound; check the stock AudioReach graph and speaker calibration."]
+evidence = [
+  { kind = "source", reference = "docs/open-issues.md", result = "Speaker quality investigation and attempts." },
+]
+
+[[area]]
+id = "power"
+status = "implemented"
+components = []
+paths = ["kernel/overlay/iokit/Kernel/meizu21-ufs-root/battery/**", "board/components/MeizuGpuPower*"]
+inputs = ["ADSP battmgr, AOP/RPMh, TSENS."]
+configuration = ["Screen off: slower polling, panel sleep, GPU IFPC; 10-minute power ring (serial 'power')."]
+procedure = ["Screen off for 600 s, then serial 'power'."]
+findings = ["Screen off for 600 s on USB power: GPU off 100%, 0.04 busy cores, about 1.4 k timer interrupts/s, junction 44 C (D445)."]
+completion = ["Battery level and voltage are trusted; standby without heat."]
+limits = ["No charging policy, current or battery temperature protection; behaviour when powered off with USB attached is unresolved; no CPU power collapse."]
+next_action = ["Measure drain off USB and implement CPU idle power collapse."]
+evidence = [
+  { kind = "source", reference = "docs/fixes.md", result = "Standby power changes D442-D445." },
+]
+
+[[area]]
+id = "packaging"
+status = "implemented"
+components = []
+paths = ["scripts/build-release.sh", "board/package-gpu.py", "board/prepare-native-payload.py", "board/prepare-apfs-bootstrap.py", "tools/windows/**", "board/tools/make-private-inputs.py"]
+inputs = ["XNU 8796.141.3 kernel, iOS 16.5 20F66 user space, private inputs listed in proprietary-files.txt."]
+configuration = ["MEIZU21_RELEASE=1: serial log off by default, quiet daemons, boot arguments under the 600-character limit."]
+procedure = ["python3 native/meizu21/tools/make-private-inputs.py", "bash build/build-release.sh", "tools/windows/Flash.ps1 for a full package"]
+findings = ["The build checks marker strings in every product so a stale object never reaches a package.", "make-private-inputs.py regenerated the six firmware headers and the Wi-Fi image byte-identical to the development tree on 2026-11-28."]
+completion = ["A clean checkout builds the boot image and the phone boots it."]
+limits = ["A clean-machine build has not been run end to end; GpuZapAssets.h has no generator."]
+next_action = ["Run the full build in a fresh environment and record the result."]
+evidence = [
+  { kind = "source", reference = "docs/building.md", result = "Build steps and verified parts." },
+]
+
+[[area]]
+id = "diagnostics"
+status = "implemented"
+components = []
+paths = ["kernel/overlay/iokit/Kernel/meizu21-ufs-root/Meizu21Usb*", "board/components/MeizuDiagnostic*", "board/components/MeizuHardwareDiag*", "scripts/decode-meizu-log.py"]
+inputs = ["USB device controller and PHY (USB 2.0), native CDC-ACM."]
+configuration = ["Serial port from about 22 s after power on; release builds start silent ('log true' replays from the oldest data)."]
+procedure = ["cat /dev/ttyACM0; send 'log true'."]
+findings = ["The port used to enumerate 100-150 s after boot and early lines were lost; starting it after touch registration (D379) captures root mount and early crashes.", "Crash lines carry signal, pc, image, offset and shared-cache slide for symbolization."]
+completion = ["Serial log and commands available on every boot."]
+limits = ["Logs before USB enumeration are kept only in the kernel buffer."]
+next_action = ["Keep the log short and pattern-terminated during captures."]
+evidence = [
+  { kind = "source", reference = "docs/flashing.md", result = "Serial log and command reference." },
+]

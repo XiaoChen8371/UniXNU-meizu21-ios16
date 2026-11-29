@@ -1,0 +1,208 @@
+diff --git a/src/nw_cfg80211_control.c b/src/nw_cfg80211_control.c
+index f60bd25..711b74c 100644
+--- a/src/nw_cfg80211_control.c
++++ b/src/nw_cfg80211_control.c
+@@ -159,8 +159,27 @@ static struct cfg80211_bss *find_bss(struct cfg80211_registered_device *rdev, co
+   if (!bssid || !is_valid_ether_addr(bssid) || !ssid || !ssid_length || ssid_length > 32 ||
+       nw_control_get_u32(request, NW_CONTROL_ATTR_FREQUENCY, &frequency)) return NULL;
+   struct ieee80211_channel *channel = ieee80211_get_channel(&rdev->wiphy, frequency);
+-  if (!channel || (channel->flags & IEEE80211_CHAN_DISABLED)) return NULL;
+-  return cfg80211_get_bss(&rdev->wiphy, channel, bssid, ssid, ssid_length, IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
++  if (!channel || (channel->flags & IEEE80211_CHAN_DISABLED)) {
++    pr_info("D210 find_bss: freq %u channel %s flags 0x%x\n", frequency, channel ? "present" : "missing", channel ? channel->flags : 0);
++    return NULL;
++  }
++  struct cfg80211_bss *found = cfg80211_get_bss(&rdev->wiphy, channel, bssid, ssid, ssid_length, IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
++  if (!found) {
++    /* D214: cfg80211_get_bss refuses the entry although the scan table lists it (type/expiry/channel pointer/use_for); take it by BSSID + frequency and log why */
++    struct cfg80211_internal_bss *entry;
++    rcu_read_lock(); spin_lock_bh(&rdev->bss_lock);
++    list_for_each_entry(entry, &rdev->bss_list, list) {
++      if (!entry->pub.channel || entry->pub.channel->center_freq != frequency || memcmp(entry->pub.bssid, bssid, ETH_ALEN)) continue;
++      pr_info("D214 find_bss: get_bss refused %02x:%02x:%02x:%02x:%02x:%02x freq %u cap 0x%x age_ms %u use_for 0x%x hold %d chan_same %d band %d\n",
++        bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5], frequency, entry->pub.capability,
++        jiffies_to_msecs(jiffies - entry->ts), entry->pub.use_for, atomic_read(&entry->hold), entry->pub.channel == channel, entry->pub.channel->band);
++      found = &entry->pub; break;
++    }
++    spin_unlock_bh(&rdev->bss_lock); rcu_read_unlock();
++    if (found) cfg80211_ref_bss(&rdev->wiphy, found);
++    else pr_info("D214 find_bss: freq %u really not in the table (ssid_len %zu)\n", frequency, ssid_length);
++  }
++  return found;
+ }
+ static int authenticate(struct cfg80211_registered_device *rdev, const struct nw_control_view *request) {
+   uint32_t auth, local = 0;
+@@ -173,6 +192,7 @@ static int authenticate(struct cfg80211_registered_device *rdev, const struct nw
+   if (!auth_request.bss) return -ENOENT;
+   auth_request.ie = nw_control_get(request, NW_CONTROL_ATTR_IE, &auth_request.ie_len);
+   int result = cfg80211_mlme_auth(rdev, primary, &auth_request);
++  if (result) pr_info("D210 mlme_auth failed %d\n", result);
+   cfg80211_put_bss(&rdev->wiphy, auth_request.bss);
+   return result;
+ }
+@@ -201,6 +221,7 @@ static int associate(struct cfg80211_registered_device *rdev, const struct nw_co
+   assoc_request.crypto.control_port_over_nl80211 = true;
+   assoc_request.crypto.control_port_no_preauth = true;
+   int result = cfg80211_mlme_assoc(rdev, primary, &assoc_request, NULL);
++  if (result) pr_info("D210 mlme_assoc failed %d\n", result);
+   if (!result) {
+     /* Upstream uses a nonzero owner marker to route control-port frames.
+      * The actual 64-bit owner is checked by the native broker above. */
+diff --git a/src/nw_mainline.c b/src/nw_mainline.c
+index b086bc0..77a61e3 100644
+--- a/src/nw_mainline.c
++++ b/src/nw_mainline.c
+@@ -7,7 +7,11 @@
+ #include "nw_cfg80211_control.h"
+ #include "nw_events.h"
+ 
+-#define UI_BSS_MAX 128
++#define UI_BSS_MAX 256
++#define UI_BSS_STALE_MS 60000   /* D400: older entries are not listed; the newest are listed first */
++#ifndef list_for_each_entry_reverse   /* the shim list header has the forward walk only */
++#define list_for_each_entry_reverse(pos, head, member) for (pos = list_entry((head)->prev, typeof(*pos), member); &pos->member != (head); pos = list_entry(pos->member.prev, typeof(*pos), member))
++#endif
+ static spinlock_t boundary_lock;
+ static struct nw_wifi_status status;
+ static struct nw_bss_info *bsses;
+@@ -45,8 +49,9 @@ static void scan_snapshot(struct net_device *dev) {
+   struct cfg80211_internal_bss *entry;
+   rcu_read_lock(); spin_lock_bh(&rdev->bss_lock); lx_shared_spin_lock(&boundary_lock);
+   bss_count = 0;
+-  list_for_each_entry(entry, &rdev->bss_list, list) {
++  list_for_each_entry_reverse(entry, &rdev->bss_list, list) {
+     if (bss_count == UI_BSS_MAX) break;
++    if (jiffies_to_msecs(jiffies - entry->ts) > UI_BSS_STALE_MS) continue;
+     const struct cfg80211_bss_ies *ies = rcu_dereference(entry->pub.ies);
+     if (!ies || !entry->pub.channel) continue;
+     struct nw_bss_info *out = &bsses[bss_count++]; memset(out, 0, sizeof(*out));
+diff --git a/src/nw_wifi.c b/src/nw_wifi.c
+index 7ba8541..a1a6a93 100644
+--- a/src/nw_wifi.c
++++ b/src/nw_wifi.c
+@@ -236,20 +236,20 @@ unsigned nw_wifi_wait_ms(unsigned maximum) {
+ }
+ void nw_wifi_set_platform(const struct lx_platform *p) { lx_plat = p; }
+ int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) {
+-  lx_plat = p; nw_board = b; ath12k_debug_mask = 0; /* Keep info/warnings and counters; skip HTT/WMI debug formatting in normal traffic. */
++  lx_plat = p; nw_board = b; ath12k_debug_mask = 0x37e; /* WMI HTC DP_HTT MAC BOOT QMI MGMT REG: board bring-up diagnostics */ /* Keep info/warnings and counters; skip HTT/WMI debug formatting in normal traffic. */
+   nw_wifi_buffer_pool_configure(1024 * 1024);
+   lx_root_init(); lx_log_tap = log_tap; nw_qrtr_init();
+-  int r = nw_mainline_init(); if (r) goto fail;
+-  r = lx_init_cfg80211_init(); if (r) goto fail;
++  int r = nw_mainline_init(); lx_log(5,"start: mainline %d",r); if (r) goto fail;
++  r = lx_init_cfg80211_init(); lx_log(5,"start: cfg80211 %d",r); if (r) goto fail;
+   cfg_started = true;
+-  r = lx_init_ieee80211_init(); if (r) goto fail;
++  r = lx_init_ieee80211_init(); lx_log(5,"start: mac80211 %d",r); if (r) goto fail;
+   mac_started = true;
+-  r = mhi_init_hook(); if (r) goto fail;
++  r = mhi_init_hook(); lx_log(5,"start: mhi %d",r); if (r) goto fail;
+   mhi_started = true;
+-  r = nw_qrtr_mhi_register(); if (r) goto fail;
++  r = nw_qrtr_mhi_register(); lx_log(5,"start: qrtr %d",r); if (r) goto fail;
+   qrtr_started = true;
+   nw_wifi_stats.stage = 1;
+-  r = ath12k_wifi7_pci_init();
++  r = ath12k_wifi7_pci_init(); lx_log(5,"start: pci %d",r);
+   if (r) goto fail;
+   pci_started = true; nw_wifi_stats.stage = 2; return 0;
+ fail:
+diff --git a/tools/prepare.sh b/tools/prepare.sh
+index 8ecc1da..a377c85 100644
+--- a/tools/prepare.sh
++++ b/tools/prepare.sh
+@@ -140,6 +140,21 @@ PY
+ # Without debugfs the firmware's extended statistics are thrown away: the copy of dp_htt.c hands them to nw_htt_ext_stats, which logs them.
+ rm -f $O/dp_htt.c; sed 's/^\t\tath12k_debugfs_htt_ext_stats_handler(ab, skb);/\t\t{ extern void nw_htt_ext_stats(struct ath12k_base *, struct sk_buff *); nw_htt_ext_stats(ab, skb); }/' $A/dp_htt.c > $O/dp_htt.c
+ grep -q 'nw_htt_ext_stats' $O/dp_htt.c || { echo "dp_htt.c patch missed" >&2; exit 1; }
++# D401: the 5 GHz rules count on 6 GHz capable radios too. With the 6 GHz rules alone a country without them (CN) left the radio limited to
++# 2402-2482 MHz and no 5 GHz channel was scanned. The copy of reg.c also logs the 5 GHz range it works from.
++python3 - "$A/reg.c" "$O/reg.c" <<'PY'
++import os, sys
++src, dst = sys.argv[1], sys.argv[2]
++s = open(src).read()
++old = '\tif (supported_bands & WMI_HOST_WLAN_5GHZ_CAP && !ar->supports_6ghz) {\n'
++assert s.count(old) == 1, "reg.c 5 GHz mark"
++s = s.replace(old, '\tif (supported_bands & WMI_HOST_WLAN_5GHZ_CAP) {\n', 1)
++old = '\tar->freq_range.start_freq = 0;\n\tar->freq_range.end_freq = 0;\n'
++assert s.count(old) == 1, "reg.c range mark"
++s = s.replace(old, old + '\tath12k_info(ab, "D401 regd update: 5 GHz rules %u-%u MHz\\n", ab->reg_freq_5ghz.start_freq, ab->reg_freq_5ghz.end_freq);\n', 1)
++if os.path.lexists(dst): os.remove(dst)
++open(dst, 'w').write(s)
++PY
+ ln -sf $L/drivers/bus/mhi/common.h out/common.h
+ python3 tools/apply-ath12k-patches.py
+ python3 tools/apply-os-patches.py
+diff --git a/userspace/nw_supplicant_frontend.c b/userspace/nw_supplicant_frontend.c
+index 4c8058a..e8f8d68 100644
+--- a/userspace/nw_supplicant_frontend.c
++++ b/userspace/nw_supplicant_frontend.c
+@@ -6,6 +6,7 @@
+ #include "wpa_supplicant_i.h"
+ #include "ctrl_iface.h"
+ #include "nw_supplicant_frontend.h"
++#include "utils/eloop.h"
+ 
+ extern void nw_sheng_report_auth_failure(void *priv);
+ extern void nw_sheng_report_request_failure(void *priv, unsigned operation, int status);
+@@ -35,6 +36,24 @@ static int fixed_command(struct wpa_supplicant *supplicant, const char *text)
+   if (os_strlcpy(buffer, text, sizeof(buffer)) >= sizeof(buffer)) return -1;
+   return command(supplicant, buffer, 0);
+ }
++#define FREQ_ALL "SET freq_list 2412-2472,5180-5240,5745-5825"
++static void restore_scan_list(void *eloop_ctx, void *user_ctx)
++{
++  (void)user_ctx;
++  fixed_command((struct wpa_supplicant *)eloop_ctx, FREQ_ALL);
++}
++static void second_scan(void *eloop_ctx, void *user_ctx)
++{
++  struct wpa_supplicant *supplicant = eloop_ctx; (void)user_ctx;
++  static unsigned tries;
++  fixed_command(supplicant, "SET freq_list 5180-5240,5745-5825");
++  if (fixed_command(supplicant, "SCAN")) {
++    if (++tries < 4) { eloop_register_timeout(1, 0, second_scan, supplicant, NULL); return; }
++  }
++  tries = 0;
++  eloop_cancel_timeout(restore_scan_list, supplicant, NULL);
++  eloop_register_timeout(4, 0, restore_scan_list, supplicant, NULL);
++}
+ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view *event)
+ {
+   size_t ssid_length, password_length;
+@@ -86,6 +105,7 @@ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view
+   }
+   os_snprintf(text, sizeof(text), "SET_NETWORK %d scan_ssid 1", id);
+   if (command(supplicant, text, 0)) goto fail;
++  eloop_cancel_timeout(second_scan, supplicant, NULL); eloop_cancel_timeout(restore_scan_list, supplicant, NULL); fixed_command(supplicant, FREQ_ALL);
+   os_snprintf(text, sizeof(text), "SELECT_NETWORK %d", id);
+   if (!command(supplicant, text, 0)) return 0;
+ fail:
+@@ -94,6 +114,9 @@ fail:
+   command(supplicant, text, 0);
+   return -1;
+ }
++/* A wildcard scan is made in two steps: the 2.4 GHz channels first (the radio is back in under a second and the list can be shown), the 5 GHz
++ * channels right after. The 5 GHz channels cost seconds of passive listening on this firmware. The channel list is the supplicant's global
++ * freq_list, changed between the steps; it is the full list again before a join or a directed scan. */
+ int nw_supplicant_request(void *context, const struct nw_control_view *event)
+ {
+   struct wpa_supplicant *supplicant = context;
+@@ -105,8 +128,15 @@ int nw_supplicant_request(void *context, const struct nw_control_view *event)
+     size_t length; const u8 *ssid = nw_control_get(event, NW_CONTROL_ATTR_SSID, &length);
+     if (ssid && length && length <= 32) {
+       char hex[65], text[80]; wpa_snprintf_hex(hex, sizeof(hex), ssid, length);
++      fixed_command(supplicant, FREQ_ALL);
+       os_snprintf(text, sizeof(text), "SCAN ssid %s", hex); result = command(supplicant, text, 0);
+-    } else result = fixed_command(supplicant, "SCAN");
++    } else {
++      eloop_cancel_timeout(second_scan, supplicant, NULL); eloop_cancel_timeout(restore_scan_list, supplicant, NULL);
++      fixed_command(supplicant, "SET freq_list 2412-2472");
++      result = fixed_command(supplicant, "SCAN");
++      if (result) fixed_command(supplicant, FREQ_ALL);
++      else eloop_register_timeout(1, 300000, second_scan, supplicant, NULL);
++    }
+     break;
+   }
+   case NW_CONTROL_POWER_REQUEST: {

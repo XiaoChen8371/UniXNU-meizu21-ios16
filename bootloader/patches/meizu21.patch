@@ -1,0 +1,350 @@
+diff -u a/DarwinBootPkg/Driver/BootArgs.h b/DarwinBootPkg/Driver/BootArgs.h
+--- a/DarwinBootPkg/Driver/BootArgs.h
++++ b/DarwinBootPkg/Driver/BootArgs.h
+@@ -4,7 +4,7 @@
+ 
+ #include <Base.h>
+ 
+-// Darwin 23 pexpert/pexpert/arm64/boot.h ABI; all fields are little-endian.
++// Darwin 22 pexpert/pexpert/arm64/boot.h ABI; all fields are little-endian.
+ typedef struct {
+   UINT16  Revision;
+   UINT16  Version;
+@@ -18,7 +18,7 @@
+   UINT32  TreePadding;
+   UINT64  DeviceTree;
+   UINT32  DeviceTreeLength;
+-  CHAR8   CommandLine[1024];
++  CHAR8   CommandLine[608];
+   UINT32  FlagsPadding;
+   UINT64  BootFlags;
+   UINT64  MemorySizeActual;
+@@ -27,7 +27,7 @@
+ STATIC_ASSERT (OFFSET_OF (DARWIN_BOOT_ARGS, DeviceTree) == 0x60, "DT ABI");
+ STATIC_ASSERT (OFFSET_OF (DARWIN_BOOT_ARGS, Video) == 0x28, "video ABI");
+ STATIC_ASSERT (OFFSET_OF (DARWIN_BOOT_ARGS, CommandLine) == 0x6c, "command line ABI");
+-STATIC_ASSERT (OFFSET_OF (DARWIN_BOOT_ARGS, MemorySizeActual) == 0x478, "memory ABI");
+-STATIC_ASSERT (sizeof (DARWIN_BOOT_ARGS) == 0x480, "boot_args ABI");
++STATIC_ASSERT (OFFSET_OF (DARWIN_BOOT_ARGS, MemorySizeActual) == 0x2d8, "memory ABI");
++STATIC_ASSERT (sizeof (DARWIN_BOOT_ARGS) == 0x2e0, "boot_args ABI");
+ 
+ #endif
+diff -u a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -5,6 +5,7 @@
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/DebugLib.h>
+ #include <Library/MemoryAllocationLib.h>
++#include <Library/CacheMaintenanceLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
+ #include <Library/PrintLib.h>
+ #include <Library/UefiLib.h>
+@@ -16,9 +17,13 @@
+ #include "BootVideo.h"
+ #include "PackedRamdisk.h"
+ #include "WindowSize.h"
++#include "OwnedMemoryTest.h"
++#include "DarwinBootGpuHandoff.h"
++#include "MeizuTouchHandoff.h"
++#include "MeizuGpuPower.h"
+ 
+ #define WINDOW_SIZE  SIZE_256MB
+-#define BLOCK_SIZE   SIZE_2MB
++#define BLOCK_SIZE   SIZE_32MB
+ #define MAX_SEGMENTS 64
+ 
+ typedef struct {
+@@ -43,6 +48,34 @@
+ 
+ #define READ_SYSREG(Name)  ({ UINT64 Value_; __asm__ volatile ("mrs %0, " #Name : "=r" (Value_)); Value_; })
+ 
++#if defined (MEIZU21_LOW_UEFI_ALLOCS)
++STATIC void FlushOwnedMemory (void *Base, unsigned long long Bytes) {
++  WriteBackInvalidateDataCacheRange (Base, (UINTN)Bytes);
++}
++
++STATIC EFI_STATUS VerifyHighWindow (EFI_PHYSICAL_ADDRESS Address, UINT64 Bytes) {
++  EFI_PHYSICAL_ADDRESS Ordinary = 0;
++  VOID *Pool = AllocatePool (SIZE_4KB);
++  EFI_STATUS Status = gBS->AllocatePages (AllocateAnyPages, EfiLoaderData, 4, &Ordinary);
++  BOOLEAN Low = Pool != NULL && !EFI_ERROR (Status) &&
++                (UINTN)Pool <= 0xFFFFFFFFULL - SIZE_4KB &&
++                Ordinary <= 0xFFFFFFFFULL - SIZE_16KB;
++  if (Pool != NULL) { FreePool (Pool); }
++  if (!EFI_ERROR (Status)) { gBS->FreePages (Ordinary, 4); }
++  if (!Low || (Bytes != SIZE_2GB && Bytes != SIZE_8GB) || Address < 0x8C0000000ULL ||
++      Address > 0xBEA400000ULL - Bytes) { return EFI_UNSUPPORTED; }
++  Print (L"MEIZU21 MEMORY: automatic page/pool allocations below 4 GiB PASS\n");
++  Print (L"MEIZU21 MEMORY: testing owned %lu GiB at %lx, two full patterns\n", Bytes >> 30, Address);
++  if (!DarwinTestOwnedMemory ((volatile unsigned long long *)(UINTN)Address,
++                             Bytes / sizeof (UINT64), FlushOwnedMemory)) {
++    Print (L"MEIZU21 MEMORY: full-window verification FAILED\n");
++    return EFI_DEVICE_ERROR;
++  }
++  Print (L"MEIZU21 MEMORY: full %lu GiB write/flush/read PASS\n", Bytes >> 30);
++  return EFI_SUCCESS;
++}
++#endif
++
+ STATIC UINT32 U32 (CONST VOID *P) { return ReadUnaligned32 ((CONST UINT32 *)P); }
+ STATIC UINT64 U64 (CONST VOID *P) { return ReadUnaligned64 ((CONST UINT64 *)P); }
+ 
+@@ -174,7 +207,8 @@
+           (Kernel->Segments[Other].Address < Segment->Address + Segment->Size)) { return EFI_LOAD_ERROR; }
+     }
+   }
+-  if (!Executable || (Kernel->Entry & 3) || (Kernel->Base & EFI_PAGE_MASK) ||
++  Kernel->Base &= ~((UINT64)SIZE_32MB - 1);
++  if (!Executable || (Kernel->Entry & 3) || (Kernel->Base & (SIZE_16KB - 1)) ||
+       (Kernel->Base > MAX_UINT64 - WINDOW_SIZE) ||
+       (Kernel->End - Kernel->Base > WINDOW_SIZE - SIZE_2MB)) { return EFI_LOAD_ERROR; }
+   return EFI_SUCCESS;
+@@ -182,7 +216,7 @@
+ 
+ STATIC
+ BOOLEAN
+-AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked)
++AdtNode (CONST UINT8 *Data, UINTN Size, UINTN *Offset, UINTN Depth, UINTN ParentPath, UINTN *RamdiskOffset, UINTN *TrustCacheOffset, UINT64 *WindowSize, BOOLEAN *KeepPacked, UINTN *DramBaseOffset, UINTN *DramSizeOffset)
+ {
+   UINT32 Properties;
+   UINT32 Children;
+@@ -192,6 +226,8 @@
+   UINTN  Candidate;
+   UINTN  TrustCandidate;
+   UINTN  MemoryCandidate;
++  UINTN  DramBaseCandidate;
++  UINTN  DramSizeCandidate;
+   CONST UINT8 *Name;
+   UINTN  NameLength;
+ 
+@@ -200,6 +236,8 @@
+   Candidate = MAX_UINTN;
+   TrustCandidate = MAX_UINTN;
+   MemoryCandidate = MAX_UINTN;
++  DramBaseCandidate = MAX_UINTN;
++  DramSizeCandidate = MAX_UINTN;
+   if ((Depth > 64) || (Size - *Offset < 8)) { return FALSE; }
+   Properties = U32 (Data + *Offset);
+   Children = U32 (Data + *Offset + 4);
+@@ -233,6 +271,14 @@
+       if ((MemoryCandidate != MAX_UINTN) || (Length != 8)) { return FALSE; }
+       MemoryCandidate = *Offset;
+     }
++    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "dram-base") == 0) {
++      if ((DramBaseCandidate != MAX_UINTN) || (Length != 8)) { return FALSE; }
++      DramBaseCandidate = *Offset;
++    }
++    if (AsciiStrCmp ((CONST CHAR8 *)(Data + *Offset - 36), "dram-size") == 0) {
++      if ((DramSizeCandidate != MAX_UINTN) || (Length != 8)) { return FALSE; }
++      DramSizeCandidate = *Offset;
++    }
+     *Offset += Length;
+     if (ALIGN_VALUE (*Offset, 4) > Size) { return FALSE; }
+     *Offset = ALIGN_VALUE (*Offset, 4);
+@@ -249,6 +295,14 @@
+     if (*TrustCacheOffset != MAX_UINTN) { return FALSE; }
+     *TrustCacheOffset = TrustCandidate;
+   }
++  if (DramBaseCandidate != MAX_UINTN) {
++    if ((Path != 1) || (*DramBaseOffset != MAX_UINTN) || (U64 (Data + DramBaseCandidate) != 0)) { return FALSE; }
++    *DramBaseOffset = DramBaseCandidate;
++  }
++  if (DramSizeCandidate != MAX_UINTN) {
++    if ((Path != 1) || (*DramSizeOffset != MAX_UINTN) || (U64 (Data + DramSizeCandidate) != 0)) { return FALSE; }
++    *DramSizeOffset = DramSizeCandidate;
++  }
+   if (MemoryCandidate != MAX_UINTN) {
+     if ((Path != 1) || (*WindowSize != 0)) { return FALSE; }
+     *WindowSize = U64 (Data + MemoryCandidate);
+@@ -256,7 +310,7 @@
+   }
+   if (Children > (Size - *Offset) / 8) { return FALSE; }
+   for (Index = 0; Index < Children; Index++) {
+-    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, WindowSize, KeepPacked)) { return FALSE; }
++    if (!AdtNode (Data, Size, Offset, Depth + 1, Path, RamdiskOffset, TrustCacheOffset, WindowSize, KeepPacked, DramBaseOffset, DramSizeOffset)) { return FALSE; }
+   }
+   return TRUE;
+ }
+@@ -441,6 +495,9 @@
+   return Status;
+ }
+ 
++#include "MeizuZapReserve.h"
++#include "MeizuRamReserve.h"
++
+ STATIC
+ EFI_STATUS
+ EFIAPI
+@@ -475,6 +532,8 @@
+   BOOLEAN                         RamdiskPacked;
+   BOOLEAN                         KeepPacked;
+   UINTN                           TrustCacheOffset;
++  UINTN                           DramBaseOffset;
++  UINTN                           DramSizeOffset;
+   UINT64                          TrustCacheAddress;
+   DARWIN_BOOT_ARGS                *Args;
+   EFI_MEMORY_DESCRIPTOR           *Map;
+@@ -484,7 +543,7 @@
+   UINTN                           Stride;
+   UINT32                          Version;
+   UINTN                           Attempt;
+-  CHAR8                           CommandLine[1024];
++  CHAR8                           CommandLine[608];
+   UINT64                          Video[6];
+ 
+   (VOID)This;
+@@ -530,9 +589,17 @@
+   Offset = 0;
+   RamdiskOffset = MAX_UINTN;
+   TrustCacheOffset = MAX_UINTN;
++  DramBaseOffset = MAX_UINTN;
++  DramSizeOffset = MAX_UINTN;
+   WindowSize = 0;
+   KeepPacked = FALSE;
+-  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &WindowSize, &KeepPacked) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++  if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &WindowSize, &KeepPacked, &DramBaseOffset, &DramSizeOffset) || (Offset != TreeSize) || (DramBaseOffset == MAX_UINTN) || (DramSizeOffset == MAX_UINTN)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
++  if (AsciiStrStr (CommandLine, "meizu_gpu_prepare=1") != NULL) {
++    Status = BindMeizuGpuPower (Tree, TreeSize);
++    if (EFI_ERROR (Status)) { goto Fail; }
++  }
++  Status = DarwinGpuBindPowerHandoff (Tree, TreeSize);
++  if (EFI_ERROR (Status)) { goto Fail; }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
+   if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
+@@ -561,10 +628,19 @@
+   if (EFI_ERROR (Status)) { goto Fail; }
+   Status = AllocateWindow (&Kernel, WindowSize, &Address);
+   if (EFI_ERROR (Status)) { goto Fail; }
++#if defined (MEIZU21_LOW_UEFI_ALLOCS)
++  Status = VerifyHighWindow (Address, WindowSize);
++  if (EFI_ERROR (Status)) { goto Fail; }
++#endif
++  if (AsciiStrStr (CommandLine, "meizu_zap_reserve=1") != NULL) {
++    Status = BindMeizuZapReservation (Tree, TreeSize, Address, WindowSize);
++    if (EFI_ERROR (Status)) { goto Fail; }
++  }
++
+   ArgsAddress = ALIGN_VALUE (Address + Kernel.End - Kernel.Base, SIZE_16KB);
+-  TreeAddress = ArgsAddress + EFI_PAGE_SIZE;
+-  RamdiskAddress = ALIGN_VALUE (TreeAddress + TreeSize, EFI_PAGE_SIZE);
+-  RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
++  TreeAddress = ArgsAddress + SIZE_16KB;
++  RamdiskAddress = ALIGN_VALUE (TreeAddress + TreeSize, SIZE_16KB);
++  RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, SIZE_16KB);
+   TrustCacheAddress = RamdiskAddress + RamdiskBytes;
+   Used = ALIGN_VALUE (TrustCacheAddress + TrustCacheSize, SIZE_16KB) - Address;
+   if (Used > WindowSize - BLOCK_SIZE) { Status = EFI_BAD_BUFFER_SIZE; goto Fail; }
+@@ -582,10 +658,14 @@
+   Args->MemorySizeActual = WindowSize;
+   Args->TopOfKernelData = Address + Used;
+   CopyMem (Args->Video, Video, sizeof (Video));
++  if (AsciiStrStr (CommandLine, "-v") != NULL) { Args->Video[1] = 0; } // Text console for bring-up logs.
+   Args->DeviceTree = Kernel.Base + TreeAddress - Address;
+   Args->DeviceTreeLength = (UINT32)TreeSize;
+   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
+   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
++  // Keep the ADT and boot_args consistent with the owned contiguous window.
++  WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + DramBaseOffset), Args->PhysicalBase);
++  WriteUnaligned64 ((UINT64 *)(UINTN)(TreeAddress + DramSizeOffset), Args->MemorySize);
+   if (Request->Ramdisk != NULL) {
+     if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
+     else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
+@@ -602,8 +682,22 @@
+   FreePool (Tree); Tree = NULL;
+   FreePool (TreePath); TreePath = NULL;
+   Root->Close (Root); Root = NULL;
++  if (AsciiStrStr (CommandLine, "meizu_goodix=1") != NULL) {
++    Status = PrepareTouchHandoff ();
++    if (EFI_ERROR (Status)) { goto Fail; }
++  }
+   Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
+   if (EFI_ERROR (Status)) { goto Fail; }
++  if (AsciiStrStr (CommandLine, "meizu_all_ram=1") != NULL) {
++    UINT64 Actual=WindowSize;
++    gMeizuRamBs=(AsciiStrStr (CommandLine, "meizu_ram_bs=1") != NULL);
++    gMeizuRamHi=(AsciiStrStr (CommandLine, "meizu_ram_hi=1") != NULL);
++    Status=BindMeizuRamOwnership((VOID*)(UINTN)TreeAddress,TreeSize,Address,WindowSize,&Actual);
++    if (EFI_ERROR(Status)) { goto Fail; }
++    Args->MemorySizeActual=Actual;
++    Status=GetMap(&Map,&Capacity,&MapSize,&Key,&Stride);
++    if (EFI_ERROR(Status)) { goto Fail; }
++  }
+   Print (L"DARWINBOOT: ARM64 va=0x%lx pa=0x%lx args=0x%lx entry=0x%lx owned=0x%lx\n",
+          Kernel.Base, Address, ArgsAddress, Address + Kernel.Entry - Kernel.Base, (UINT64)WindowSize);
+   Print (L"DARWINBOOT: video base=0x%lx display=%lu row=%lu width=%lu height=%lu depth=%lu\n",
+diff -u a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -9,20 +9,38 @@
+ 
+ [Sources]
+   DarwinBoot.c
++  MeizuTouchHandoff.h
++  MeizuGpuPower.h
++  MeizuGpuQmp.h
+   PackedRamdisk.h
+   BootArgs.h
+   BootVideo.h
++  OwnedMemoryTest.h
++  DarwinBootZapHandoff.h
++  Meizu21ZapHandoff.h
++  Meizu21ZapTrial.h
++  DarwinBootGpuHandoff.h
++  GpuPowerHandoffAdt.h
++  GpuPowerHandoffGuid.h
++  GpuPowerOnlyHandoff.h
++  GpuPowerReport.h
++  GpuPowerPolicy.h
++  GpuBusProbe.h
++  GpuClockWitness.h
+   DiagFont.h
+   Entry.S
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
++  QcomPkg/QcomPkg.dec
+   UniXNUPkg/UniXNUPkg.dec
+ 
+ [LibraryClasses]
+   BaseLib
+   BaseMemoryLib
++  CacheMaintenanceLib
+   DebugLib
++  DxeServicesTableLib
+   MemoryAllocationLib
+   PrintLib
+   UefiBootServicesTableLib
+@@ -30,6 +48,8 @@
+   UefiLib
+ 
+ [Protocols]
++  gQcomScmProtocolGuid ## CONSUMES
++  gEfiClockProtocolGuid ## CONSUMES
+   gUniXNULoaderProtocolGuid ## PRODUCES
+   gEfiSimpleFileSystemProtocolGuid ## CONSUMES
+   gEfiLoadedImageProtocolGuid ## CONSUMES
+diff -u a/DarwinBootPkg/Driver/PackedRamdisk.h b/DarwinBootPkg/Driver/PackedRamdisk.h
+--- a/DarwinBootPkg/Driver/PackedRamdisk.h
++++ b/DarwinBootPkg/Driver/PackedRamdisk.h
+@@ -17,7 +17,7 @@
+   UINT64 Logical, Count, Table, Cursor, End, Index, Offset, Length;
+   *Expanded = InputSize;
+   *Packed = FALSE;
+-  if ((InputSize > SIZE_256MB) || ((Input == NULL) != (InputSize == 0))) { return FALSE; }
++  if ((InputSize > (4ULL << 30)) || ((Input == NULL) != (InputSize == 0))) { return FALSE; }
+   if ((InputSize < 8) || (CompareMem (Input, "DBRDISK1", 8) != 0)) { return TRUE; }
+   if ((InputSize < 32) || (ReadUnaligned32 ((CONST UINT32 *)(Bytes + 8)) != 1) ||
+       (ReadUnaligned32 ((CONST UINT32 *)(Bytes + 12)) != EFI_PAGE_SIZE)) { return FALSE; }
+diff -u a/DarwinBootPkg/Driver/WindowSize.h b/DarwinBootPkg/Driver/WindowSize.h
+--- a/DarwinBootPkg/Driver/WindowSize.h
++++ b/DarwinBootPkg/Driver/WindowSize.h
+@@ -4,6 +4,6 @@
+ // Allocation still requires one real conventional-memory run. This is a
+ // parser bound, never a declaration of available RAM or an allocation fallback.
+ static inline int DarwinWindowSizeValid(unsigned long long size) {
+-  return size >= 0x10000000ULL && size <= 0x200000000ULL && !(size & 0x1fffffULL);
++  return size >= 0x10000000ULL && size <= 0x300000000ULL && !(size & 0x1fffffULL);
+ }
+ #endif

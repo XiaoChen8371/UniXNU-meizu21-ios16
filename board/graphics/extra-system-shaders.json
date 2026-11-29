@@ -1,0 +1,32 @@
+[
+  {
+    "path": "/System/Library/PrivateFrameworks/PhotoImaging.framework/default.metallib",
+    "bytes": 13276,
+    "sha256": "a8b4c684a5110ee69966670e894291180a2526a41cfe339a07ca54c2d9e73b47"
+  },
+  {
+    "path": "/System/Library/PrivateFrameworks/PhotosUICore.framework/default.metallib",
+    "bytes": 84276,
+    "sha256": "56ab269f772c76cc4382f86ccef9f76ef1f73f05e71bfb93a037575cded56206"
+  },
+  {
+    "path": "/System/Library/PrivateFrameworks/PridePoster.framework/default.metallib",
+    "bytes": 46440,
+    "sha256": "67f0002f9a22916fd7fa3a3e3e07c3fce0cb6a30e5bb7ee6895a2f2f7b80cadc"
+  },
+  {
+    "path": "/System/Library/PrivateFrameworks/WeatherMaps.framework/OverlayRenderFunctions.metallib",
+    "bytes": 20063,
+    "sha256": "62a7cd6f7254dc0733b46a52244f899b3077854dafa6094d0437ac516952c43e"
+  },
+  {
+    "path": "/System/Library/PrivateFrameworks/WeatherMaps.framework/SnapshotKernel.metallib",
+    "bytes": 5296,
+    "sha256": "daa534803e71affd8fe22a45a4b6c8b691281bc6813a5711d1cf938fc7d155a3"
+  },
+  {
+    "path": "/System/Library/PrivateFrameworks/WeatherUI.framework/default.metallib",
+    "bytes": 118,
+    "sha256": "78a8d8cf67ef6cb2b23e369bb335e23f8a55337899a165c965a7a8506613e209"
+  }
+]

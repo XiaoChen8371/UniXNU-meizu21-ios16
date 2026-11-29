@@ -1,0 +1,1046 @@
+diff -u a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -985,6 +985,7 @@
+ endif
+ 
+ with_gfx_compute = [
++  with_tools.contains('freedreno'),
+   with_any_opengl,
+   with_any_vk,
+   with_clc,
+diff -u a/meson.options b/meson.options
+--- a/meson.options
++++ b/meson.options
+@@ -222,12 +222,19 @@
+   'freedreno-kmds',
+   type : 'array',
+   value : ['msm'],
+-  choices : ['msm', 'kgsl', 'virtio', 'wsl'],
++  choices : ['msm', 'kgsl', 'virtio', 'wsl', 'darwin'],
+   description : 'List of kernel-mode drivers to enable for freedreno ' +
+                 'gallium and vulkan driver',
+ )
+ 
+ option(
++  'tu-darwin-abi-dir',
++  type : 'string',
++  value : '',
++  description : 'Directory holding NativeAdrenoABI.h for the Turnip darwin kernel backend (freedreno-kmds=darwin)',
++)
++
++option(
+   'amdgpu-virtio',
+   type : 'boolean',
+   value : false,
+@@ -899,3 +906,14 @@
+   value : false,
+   description : 'Build panfrost Rust components.'
+ )
++
++option('offline-adreno-probe', type : 'string', value : '',
++       description : 'C source for an explicitly requested offline compiler fixture')
++
++option('offline-air-nir-dir', type : 'string', value : '',
++       description : 'Optional external AIR frontend source directory for offline tests')
++option('offline-air-nir-llvm-config', type : 'string', value : '',
++       description : 'Explicit LLVM config executable for the offline AIR frontend')
++
++option('tu-builtin-source-id', type : 'string', value : '', description : 'Exact builtin compiler source and profile identity')
++option('tu-builtin-pack-header', type : 'string', value : '', description : 'Explicit generated builtin pack header; empty retains compiler path')
+diff -u a/src/freedreno/fdl/fd6_layout.c b/src/freedreno/fdl/fd6_layout.c
+--- a/src/freedreno/fdl/fd6_layout.c
++++ b/src/freedreno/fdl/fd6_layout.c
+@@ -193,7 +193,11 @@
+           * aligned gmem store. turnip can use CP_BLIT to work without this
+           * extra alignment, but gallium driver doesn't implement it yet
+           */
+-         if (layout->cpp > 4)
++         /* An explicit layout's rows are their owner's (an imported surface's): they take the
++          * hardware's own alignment, 64 bytes, and turnip loads and stores such an image over its
++          * texels alone where its size is not whole blocks (tu_attachment_unpadded).
++          */
++         if (layout->cpp > 4 && !explicit_layout)
+             layout->pitchalign = fdl_cpp_shift(layout) - 2;
+ 
+          /* when possible, use a bit more alignment than necessary
+diff -u a/src/freedreno/ir3/ir3_disk_cache.c b/src/freedreno/ir3/ir3_disk_cache.c
+--- a/src/freedreno/ir3/ir3_disk_cache.c
++++ b/src/freedreno/ir3/ir3_disk_cache.c
+@@ -37,7 +37,8 @@
+    const struct build_id_note *note =
+       build_id_find_nhdr_for_addr(ir3_disk_cache_init);
+    unsigned build_id_len = build_id_length(note);
+-   assert(note && build_id_len == BUILD_ID_EXPECTED_HASH_LENGTH); /* sha1 */
++   /* Mach-O identifies a build with its 16-byte LC_UUID; ELF uses SHA-1. */
++   assert(note && build_id_len == (DETECT_OS_APPLE ? 16 : BUILD_ID_EXPECTED_HASH_LENGTH));
+ 
+    const uint8_t *id_sha1 = build_id_data(note);
+    assert(id_sha1);
+diff -u a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+--- a/src/freedreno/ir3/ir3_shader.c
++++ b/src/freedreno/ir3/ir3_shader.c
+@@ -352,17 +352,27 @@
+    char *disasm_data = NULL;
+    size_t disasm_size = 0;
+    FILE *disasm_stream = open_memstream(&disasm_data, &disasm_size);
++   if (!disasm_stream)
++      goto fail;
+    ir3_shader_disasm(v, v->bin, disasm_stream);
+-   fflush(disasm_stream);
++   if (fclose(disasm_stream)) {
++      free(disasm_data);
++      goto fail;
++   }
+ 
+    struct ir3_kernel_info info;
+    memset(&info, 0, sizeof(info));
+    info.numwg = INVALID_REG;
+ 
+-   fseek(disasm_stream, 0, SEEK_SET);
+-   rt_v->ir = ir3_parse(rt_v, &info, disasm_stream);
++   /* open_memstream is a write stream; read the completed bytes separately. */
++   FILE *input = fmemopen(disasm_data, disasm_size, "r");
++   if (!input) {
++      free(disasm_data);
++      goto fail;
++   }
++   rt_v->ir = ir3_parse(rt_v, &info, input);
+ 
+-   fclose(disasm_stream);
++   fclose(input);
+    free(disasm_data);
+ 
+    if (!rt_v->ir) {
+diff -u a/src/freedreno/ir3/ir3_shader.h b/src/freedreno/ir3/ir3_shader.h
+--- a/src/freedreno/ir3/ir3_shader.h
++++ b/src/freedreno/ir3/ir3_shader.h
+@@ -1161,7 +1161,16 @@
+    } else if (safe_constlen) {
+       return compiler->max_const_safe - safe_shared_consts_size;
+    } else if (v->type == MESA_SHADER_FRAGMENT) {
+-      return compiler->max_const_frag - shared_consts_size;
++      /* Where a fragment shader may fill the whole pipeline's const space
++       * (max_const_frag == max_const_pipeline), a large one does, with pushed
++       * UBO ranges and its preamble: any const of another stage then makes
++       * ir3_trim_constlen swap it for its safe_constlen variant, which reads
++       * its uniforms from memory. Leave the other stages the share a safe
++       * variant would leave them.
++       */
++      uint32_t others = compiler->max_const_frag == compiler->max_const_pipeline ?
++         compiler->max_const_safe - safe_shared_consts_size : 0;
++      return compiler->max_const_frag - shared_consts_size - others;
+    } else {
+       return compiler->max_const_geom - shared_consts_size_geom;
+    }
+diff -u a/src/freedreno/ir3/meson.build b/src/freedreno/ir3/meson.build
+--- a/src/freedreno/ir3/meson.build
++++ b/src/freedreno/ir3/meson.build
+@@ -173,3 +173,31 @@
+   ),
+   suite: ['freedreno'],
+ )
++
++if get_option('offline-adreno-probe') != ''
++  executable(
++    'adreno_compiler_probe',
++    get_option('offline-adreno-probe'),
++    link_with : libfreedreno_ir3,
++    dependencies : [idep_libir3decode, idep_mesautil, idep_nir],
++    include_directories : [inc_freedreno, inc_include, inc_src],
++    build_by_default : false,
++  )
++endif
++
++if get_option('offline-air-nir-dir') != ''
++  air_llvm_config = find_program(get_option('offline-air-nir-llvm-config'), required : true)
++  air_cpp_args = run_command(air_llvm_config, '--cxxflags', check : true).stdout().strip().split()
++  air_link_args = run_command(air_llvm_config, '--ldflags', '--libs', 'core', 'bitreader', 'bitwriter', 'analysis', '--system-libs', check : true).stdout().strip().split()
++  air_dir = get_option('offline-air-nir-dir')
++  executable(
++    'air_nir',
++    [air_dir / 'Frontend.cpp', air_dir / 'MesaBackend.c', air_dir / 'Library.c'],
++    cpp_args : air_cpp_args,
++    link_args : air_link_args,
++    link_with : libfreedreno_ir3,
++    dependencies : [idep_libir3decode, idep_mesautil, idep_nir],
++    include_directories : [inc_freedreno, inc_include, inc_src],
++    build_by_default : false,
++  )
++endif
+diff -u a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -100,6 +100,7 @@
+ ]
+ 
+ tu_link_with = []
++tu_link_args = []
+ tu_deps = []
+ tu_flags = [sse2_args]
+ 
+@@ -115,6 +116,10 @@
+   tu_wsi = true
+ endif
+ 
++if with_platform_macos
++  tu_wsi = true
++endif
++
+ if system_has_kms_drm and not with_platform_android
+   tu_wsi = true
+ endif
+@@ -132,6 +137,19 @@
+   libtu_files += files('tu_knl_kgsl.cc')
+ endif
+ 
++if freedreno_kmds.contains('darwin')
++  tu_flags += '-DTU_HAS_DARWIN'
++  libtu_files += files('tu_knl_darwin.cc', 'tu_builtin_cache.cc')
++  tu_flags += '-DTU_BUILTIN_SOURCE_ID="' + get_option('tu-builtin-source-id') + '"'
++  if get_option('tu-builtin-pack-header') != ''
++    tu_flags += '-DTU_BUILTIN_PACK_HEADER="' + get_option('tu-builtin-pack-header') + '"'
++  endif
++  libtu_includes += include_directories(get_option('tu-darwin-abi-dir'), is_system : false)
++  tu_deps += dependency('appleframeworks', modules : ['IOKit', 'CoreGraphics', 'Foundation', 'QuartzCore'])
++  # The wsi layer's device entrypoint table references weak symbols that nothing defines; ld64 needs them allowed.
++  tu_link_args += ['-Wl,-undefined,dynamic_lookup']
++endif
++
+ if freedreno_kmds.contains('msm')
+   tu_flags += '-DTU_HAS_MSM'
+   libtu_files += files('tu_knl_drm_msm.cc', 'tu_knl_drm.cc')
+@@ -225,7 +243,7 @@
+   c_args : [no_override_init_args, tu_flags, soong_compat_c_args],
+   cpp_args : [tu_cpp_args, tu_flags, soong_compat_cpp_args],
+   gnu_symbol_visibility : 'hidden',
+-  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],
++  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id, tu_link_args],
+   link_depends : vulkan_icd_link_depends,
+   install : true,
+ )
+diff -u a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
+--- a/src/freedreno/vulkan/tu_clear_blit.cc
++++ b/src/freedreno/vulkan/tu_clear_blit.cc
+@@ -725,9 +725,19 @@
+    /* nothing to do here */
+ }
+ 
++extern __thread unsigned tu_darwin_blit_tag;
++void tu_darwin_blit_count(void);
++void tu_darwin_op_note(unsigned tag, unsigned regions, uint64_t units);
++struct tu_blit_tag_scope {
++   unsigned prev;
++   explicit tu_blit_tag_scope(unsigned tag) : prev(tu_darwin_blit_tag) { tu_darwin_blit_tag = tag; }
++   ~tu_blit_tag_scope() { tu_darwin_blit_tag = prev; }
++};
++
+ static void
+ r2d_run(struct tu_cmd_buffer *cmd, struct tu_cs *cs)
+ {
++   tu_darwin_blit_count();
+    if (cmd->device->physical_device->info->magic.RB_DBG_ECO_CNTL_blit !=
+        cmd->device->physical_device->info->magic.RB_DBG_ECO_CNTL) {
+       /* This a non-context register, so we have to WFI before changing. */
+@@ -981,33 +991,39 @@
+ compile_shader(struct tu_device *dev, struct nir_shader *nir,
+                unsigned consts, unsigned *offset, enum global_shader idx)
+ {
+-   nir->options = ir3_get_compiler_options(dev->compiler);
++   /* A provisioned variant bypasses NIR/compiler work while retaining the
++    * original global-BO upload, addresses and command emission below. */
++   struct ir3_shader_variant *so = dev->builtin_variants[idx];
++   struct ir3_shader *sh = NULL;
++   if (so) {
++      ralloc_free(nir);
++   } else {
++      nir->options = ir3_get_compiler_options(dev->compiler);
+ 
+-   nir_assign_io_var_locations(nir, nir_var_shader_in);
+-   nir_assign_io_var_locations(nir, nir_var_shader_out);
++      nir_assign_io_var_locations(nir, nir_var_shader_in);
++      nir_assign_io_var_locations(nir, nir_var_shader_out);
+ 
+-   struct ir3_const_allocations const_allocs = {};
+-   if (consts > 0)
+-      ir3_const_alloc(&const_allocs, IR3_CONST_ALLOC_UBO_RANGES, align(consts, 8), 1);
+-
+-   const struct ir3_shader_options options = {
+-      .api_wavesize = IR3_SINGLE_OR_DOUBLE,
+-      .real_wavesize = IR3_SINGLE_OR_DOUBLE,
+-      .const_allocs = const_allocs,
+-      .fragdata_dynamic_remap =
+-         idx >= GLOBAL_SH_VS_CLEAR && idx <= GLOBAL_SH_FS_CLEAR_MAX,
+-   };
++      struct ir3_const_allocations const_allocs = {};
++      if (consts > 0)
++         ir3_const_alloc(&const_allocs, IR3_CONST_ALLOC_UBO_RANGES, align(consts, 8), 1);
++
++      const struct ir3_shader_options options = {
++         .api_wavesize = IR3_SINGLE_OR_DOUBLE,
++         .real_wavesize = IR3_SINGLE_OR_DOUBLE,
++         .const_allocs = const_allocs,
++         .fragdata_dynamic_remap =
++            idx >= GLOBAL_SH_VS_CLEAR && idx <= GLOBAL_SH_FS_CLEAR_MAX,
++      };
+ 
+-   ir3_finalize_nir(dev->compiler, &options.nir_options, nir);
++      ir3_finalize_nir(dev->compiler, &options.nir_options, nir);
+ 
+-   ir3_nir_lower_io(nir);
++      ir3_nir_lower_io(nir);
+ 
+-   struct ir3_shader *sh =
+-      ir3_shader_from_nir(dev->compiler, nir, &options);
++      sh = ir3_shader_from_nir(dev->compiler, nir, &options);
+ 
+-   struct ir3_shader_key key = {};
+-   struct ir3_shader_variant *so =
+-      ir3_shader_get_variant(sh, &key, false, false, NULL, NULL);
++      struct ir3_shader_key key = {};
++      so = ir3_shader_get_variant(sh, &key, false, false, NULL, NULL);
++   }
+ 
+    struct tu6_global *global = dev->global_bo_map;
+ 
+@@ -1045,6 +1061,8 @@
+       if (dev->global_shaders[i])
+          ir3_shader_destroy(dev->global_shaders[i]);
+    }
++   ralloc_free(dev->builtin_cache_owner);
++   dev->builtin_cache_owner = NULL;
+ }
+ 
+ enum r3d_type {
+@@ -2722,6 +2740,8 @@
+                  const VkBlitImageInfo2 *pBlitImageInfo)
+ 
+ {
++   tu_blit_tag_scope tu_blit_tag_scope_(5);
++   { uint64_t u = 0; for (uint32_t i = 0; i < pBlitImageInfo->regionCount; i++) { const VkImageBlit2 &b = pBlitImageInfo->pRegions[i]; const uint64_t w = b.dstOffsets[1].x > b.dstOffsets[0].x ? b.dstOffsets[1].x - b.dstOffsets[0].x : b.dstOffsets[0].x - b.dstOffsets[1].x, h = b.dstOffsets[1].y > b.dstOffsets[0].y ? b.dstOffsets[1].y - b.dstOffsets[0].y : b.dstOffsets[0].y - b.dstOffsets[1].y; u += w * h; } tu_darwin_op_note(5, pBlitImageInfo->regionCount, u); }
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, src_image, pBlitImageInfo->srcImage);
+    VK_FROM_HANDLE(tu_image, dst_image, pBlitImageInfo->dstImage);
+@@ -2894,6 +2914,8 @@
+ tu_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
+                          const VkCopyBufferToImageInfo2 *pCopyBufferToImageInfo)
+ {
++   tu_blit_tag_scope tu_blit_tag_scope_(2);
++   { uint64_t u = 0; for (uint32_t i = 0; i < pCopyBufferToImageInfo->regionCount; i++) u += (uint64_t)pCopyBufferToImageInfo->pRegions[i].imageExtent.width * pCopyBufferToImageInfo->pRegions[i].imageExtent.height * pCopyBufferToImageInfo->pRegions[i].imageExtent.depth; tu_darwin_op_note(2, pCopyBufferToImageInfo->regionCount, u); }
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, dst_image, pCopyBufferToImageInfo->dstImage);
+    VK_FROM_HANDLE(tu_buffer, src_buffer, pCopyBufferToImageInfo->srcBuffer);
+@@ -3101,6 +3123,8 @@
+ tu_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
+                          const VkCopyImageToBufferInfo2 *pCopyImageToBufferInfo)
+ {
++   tu_blit_tag_scope tu_blit_tag_scope_(3);
++   { uint64_t u = 0; for (uint32_t i = 0; i < pCopyImageToBufferInfo->regionCount; i++) u += (uint64_t)pCopyImageToBufferInfo->pRegions[i].imageExtent.width * pCopyImageToBufferInfo->pRegions[i].imageExtent.height * pCopyImageToBufferInfo->pRegions[i].imageExtent.depth; tu_darwin_op_note(3, pCopyImageToBufferInfo->regionCount, u); }
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, src_image, pCopyImageToBufferInfo->srcImage);
+    VK_FROM_HANDLE(tu_buffer, dst_buffer, pCopyImageToBufferInfo->dstBuffer);
+@@ -3464,6 +3488,8 @@
+ tu_CmdCopyImage2(VkCommandBuffer commandBuffer,
+                  const VkCopyImageInfo2 *pCopyImageInfo)
+ {
++   tu_blit_tag_scope tu_blit_tag_scope_(4);
++   { uint64_t u = 0; for (uint32_t i = 0; i < pCopyImageInfo->regionCount; i++) u += (uint64_t)pCopyImageInfo->pRegions[i].extent.width * pCopyImageInfo->pRegions[i].extent.height * pCopyImageInfo->pRegions[i].extent.depth; tu_darwin_op_note(4, pCopyImageInfo->regionCount, u); }
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, src_image, pCopyImageInfo->srcImage);
+    VK_FROM_HANDLE(tu_image, dst_image, pCopyImageInfo->dstImage);
+@@ -3737,6 +3763,8 @@
+ tu_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
+                   const VkCopyBufferInfo2 *pCopyBufferInfo)
+ {
++   tu_blit_tag_scope tu_blit_tag_scope_(1);
++   { uint64_t u = 0; for (uint32_t i = 0; i < pCopyBufferInfo->regionCount; i++) u += pCopyBufferInfo->pRegions[i].size; tu_darwin_op_note(1, pCopyBufferInfo->regionCount, u); }
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_buffer, src_buffer, pCopyBufferInfo->srcBuffer);
+    VK_FROM_HANDLE(tu_buffer, dst_buffer, pCopyBufferInfo->dstBuffer);
+@@ -3788,6 +3816,7 @@
+                    VkDeviceSize dataSize,
+                    const void *pData)
+ {
++   tu_blit_tag_scope tu_blit_tag_scope_(8);
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
+ 
+@@ -3884,6 +3913,7 @@
+                  VkDeviceSize fillSize,
+                  uint32_t data)
+ {
++   tu_blit_tag_scope tu_blit_tag_scope_(7);
+    VK_FROM_HANDLE(tu_buffer, buffer, dstBuffer);
+ 
+    fillSize = vk_buffer_range(&buffer->vk, dstOffset, fillSize);
+@@ -3899,6 +3929,7 @@
+ tu_CmdResolveImage2(VkCommandBuffer commandBuffer,
+                     const VkResolveImageInfo2 *pResolveImageInfo)
+ {
++   tu_blit_tag_scope tu_blit_tag_scope_(6);
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, src_image, pResolveImageInfo->srcImage);
+    VK_FROM_HANDLE(tu_image, dst_image, pResolveImageInfo->dstImage);
+@@ -4295,6 +4326,7 @@
+                       uint32_t rangeCount,
+                       const VkImageSubresourceRange *pRanges)
+ {
++   tu_blit_tag_scope tu_blit_tag_scope_(9);
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, image, image_h);
+ 
+@@ -4337,6 +4369,7 @@
+                              uint32_t rangeCount,
+                              const VkImageSubresourceRange *pRanges)
+ {
++   tu_blit_tag_scope tu_blit_tag_scope_(10);
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    VK_FROM_HANDLE(tu_image, image, image_h);
+ 
+@@ -5106,6 +5139,7 @@
+                        uint32_t rectCount,
+                        const VkClearRect *pRects)
+ {
++   tu_blit_tag_scope tu_blit_tag_scope_(11);
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+ 
+    for (uint32_t j = 0; j < attachmentCount; j++) {
+@@ -5207,6 +5241,7 @@
+                            struct tu_cs *cs,
+                            uint32_t a)
+ {
++   tu_blit_tag_scope tu_blit_tag_scope_(12);
+    const struct tu_render_pass_attachment *attachment =
+       &cmd->state.pass->attachments[a];
+ 
+@@ -5598,6 +5633,33 @@
+    r3d_coords_raw(cmd, cs, coords);
+ }
+ 
++/* A linear attachment over memory imported from a host pointer (an IOSurface's pages) or laid out by its owner (an explicit DRM
++ * format modifier layout, whose pitch fdl6_layout aligns to 64 bytes alone) has no padding past its edges: its rows are as tight
++ * as their owner made them and its last row may end the memory. GMEM loads and stores by blit events move whole gmem_align_w x
++ * gmem_align_h blocks, so such an attachment whose size is not whole blocks is loaded and stored by draws and 2D blits over its
++ * texels alone, and still renders in GMEM.
++ */
++bool
++tu_attachment_unpadded(struct tu_cmd_buffer *cmd, const struct tu_image_view *iview)
++{
++   const struct fd_dev_info *info = cmd->device->physical_device->info;
++   const struct fdl_layout *layout = &iview->image->layout[0];
++   if (layout->tile_mode != TILE6_LINEAR ||
++       !(iview->image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
++         (iview->image->vk.external_handle_types &
++          (VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT |
++           VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT))))
++      return false;
++   /* A blit event's blocks reach up to gmem_align_w - 1 texels past a row's last one and up to gmem_align_h - 1 rows past
++    * the last row. Rows whose pitch holds the width rounded up to a block take that reach in their own padding (a surface
++    * 3048 texels wide with 64-byte rows has 8 texels of it), so only a height that is not whole blocks, or a pitch tighter
++    * than that, needs the draws and 2D blits: a screen-size surface otherwise paid a shaded load and a 2D store per pass.
++    */
++   const uint32_t level = iview->vk.base_mip_level;
++   const uint32_t reach = ALIGN_POT(iview->view.width, info->gmem_align_w) * layout->cpp;
++   return iview->view.height % info->gmem_align_h || reach > fdl_pitch(layout, level);
++}
++
+ template <chip CHIP>
+ static void
+ load_3d_blit(struct tu_cmd_buffer *cmd,
+@@ -5758,6 +5820,7 @@
+ 
+    if (TU_DEBUG(3D_LOAD) ||
+        cmd->state.pass->has_fdm ||
++       tu_attachment_unpadded(cmd, iview) ||
+        /* Replicating unresolve seems to not work and the blob never uses it.
+         */
+        (a != gmem_a)) {
+@@ -5981,6 +6044,9 @@
+    if (TU_DEBUG(UNALIGNED_STORE))
+       return true;
+ 
++   if (tu_attachment_unpadded(cmd, iview))
++      return true;
++
+    unsigned render_area_count =
+       cmd->state.per_layer_render_area ? cmd->state.pass->num_views : 1;
+ 
+diff -u a/src/freedreno/vulkan/tu_clear_blit.h b/src/freedreno/vulkan/tu_clear_blit.h
+--- a/src/freedreno/vulkan/tu_clear_blit.h
++++ b/src/freedreno/vulkan/tu_clear_blit.h
+@@ -100,6 +100,9 @@
+ void
+ tu_choose_gmem_layout(struct tu_cmd_buffer *cmd);
+ 
++bool
++tu_attachment_unpadded(struct tu_cmd_buffer *cmd, const struct tu_image_view *iview);
++
+ void
+ tu_cmd_fill_buffer_addr(VkCommandBuffer commandBuffer,
+                         VkDeviceAddress dstAddr,
+diff -u a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1452,6 +1452,17 @@
+       return true;
+    }
+ 
++   /* An attachment in lazily allocated memory that has none yet (a transient attachment, Metal's memoryless texture) keeps none in
++    * GMEM rendering, where it lives in tile memory alone, while SYSMEM rendering makes its memory for good
++    * (tu_allocate_transient_attachments). The autotuner's choice, SYSMEM by default for passes of few draws, is a matter of bandwidth,
++    * which does not weigh the memory: a 3048x2032 RGBA16F attachment is 48 MiB. */
++   for (unsigned i = 0; i < cmd->state.pass->attachment_count; i++) {
++      const struct tu_image_view *iview = cmd->state.attachments[i];
++      if (iview && !(iview->image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) && iview->image->mem &&
++          iview->image->mem->lazy && !iview->image->mem->bo)
++         return false;
++   }
++
+    tu_autotune::render_mode optimal_mode =
+       cmd->device->autotune->get_optimal_mode(cmd, rp_ctx, rp_key);
+    bool use_sysmem = optimal_mode == tu_autotune::render_mode::SYSMEM;
+@@ -4039,6 +4050,41 @@
+    tu_trace_end_render_pass<CHIP>(cmd, false);
+ }
+ 
++/* How render passes were rendered, for the process's telemetry (tu_render_mode_stats): [0] GMEM passes, [1] their thousands of
++ * pixels, [2] SYSMEM passes the autotuner chose, [3] their thousands of pixels, [4] SYSMEM passes for any other reason, [5] their
++ * thousands of pixels, [6] GMEM passes with an attachment loaded or stored over its texels alone (tu_attachment_unpadded).
++ */
++static uint64_t tu_render_mode_counts[8];
++
++static void
++tu_note_render_mode(struct tu_cmd_buffer *cmd, bool sysmem)
++{
++   const VkExtent2D extent = cmd->state.render_areas[0].extent;
++   const uint64_t kpx = (uint64_t) extent.width * extent.height / 1000;
++   const char *reason = cmd->state.rp.gmem_disable_reason;
++   const unsigned slot =
++      !sysmem ? 0 : reason && !strcmp(reason, "Autotune selected sysmem") ? 2 : 4;
++   p_atomic_inc(&tu_render_mode_counts[slot]);
++   p_atomic_add(&tu_render_mode_counts[slot + 1], kpx);
++   if (sysmem)
++      return;
++   for (unsigned i = 0; i < cmd->state.pass->attachment_count; i++) {
++      const struct tu_image_view *iview = cmd->state.attachments[i];
++      if (iview && tu_attachment_unpadded(cmd, iview)) {
++         p_atomic_inc(&tu_render_mode_counts[6]);
++         break;
++      }
++   }
++}
++
++extern "C" __attribute__((visibility("default"))) void tu_render_mode_stats(uint64_t out[8]);
++extern "C" __attribute__((visibility("default"))) void
++tu_render_mode_stats(uint64_t out[8])
++{
++   for (unsigned i = 0; i < 8; i++)
++      out[i] = p_atomic_read(&tu_render_mode_counts[i]);
++}
++
+ template <chip CHIP>
+ void
+ tu_cmd_render(struct tu_cmd_buffer *cmd_buffer,
+@@ -4050,7 +4096,9 @@
+    tu_autotune::rp_key_opt rp_key = cmd_buffer->device->autotune->emit_preempt_latency_tracking_rp_hash(cmd_buffer);
+ 
+    tu_autotune::rp_ctx_t rp_ctx = NULL;
+-   if (use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key))
++   const bool sysmem = use_sysmem_rendering(cmd_buffer, &rp_ctx, rp_key);
++   tu_note_render_mode(cmd_buffer, sysmem);
++   if (sysmem)
+       tu_cmd_render_sysmem<CHIP>(cmd_buffer, rp_ctx);
+    else
+       tu_cmd_render_tiles<CHIP>(cmd_buffer, rp_ctx, fdm_offsets);
+diff -u a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -34,6 +34,7 @@
+ #include "fdl/freedreno_layout.h"
+ #include "tu_acceleration_structure.h"
+ #include "tu_clear_blit.h"
++#include "tu_builtin_cache.h"
+ #include "tu_cmd_buffer.h"
+ #include "tu_cs.h"
+ #include "tu_descriptor_set.h"
+@@ -327,6 +328,7 @@
+       .EXT_extended_dynamic_state2 = true,
+       .EXT_extended_dynamic_state3 = true,
+       .EXT_external_memory_dma_buf = true,
++      .EXT_external_memory_host = device->has_host_import,
+       .EXT_filter_cubic = device->info->props.has_tex_filter_cubic,
+       .EXT_fragment_density_map = true,
+       .EXT_fragment_density_map_offset = true,
+@@ -1163,6 +1165,8 @@
+          : pdevice->info->props.max_storage_buffer_range_bytes;
+    props->maxPushConstantsSize = MAX_PUSH_CONSTANTS_SIZE;
+    props->maxMemoryAllocationCount = UINT32_MAX;
++   /* VK_EXT_external_memory_host: the kernel pins whole 4 KiB pages. */
++   props->minImportedHostPointerAlignment = 4096;
+    props->maxSamplerAllocationCount = 64 * 1024;
+    props->bufferImageGranularity = 64;          /* A cache line */
+    props->sparseAddressSpaceSize = pdevice->va_size;
+@@ -3046,6 +3050,11 @@
+ 
+    global = (struct tu6_global *)device->global_bo->map;
+    device->global_bo_map = global;
++#ifdef TU_HAS_DARWIN
++   result = tu_builtin_pack_load(device);
++   if (result != VK_SUCCESS)
++      goto fail_null_accel_struct;
++#endif
+    tu_init_clear_blit_shaders(device);
+ 
+    if (device->vk.enabled_features.accelerationStructure &&
+@@ -3161,6 +3170,9 @@
+                                  "pthread condattr init");
+       goto fail_timeline_cond;
+    }
++#ifndef __APPLE__
++   /* Darwin has no pthread_condattr_setclock: its condition variables always use the realtime clock, and the darwin
++    * backend converts monotonic deadlines itself. */
+    if (pthread_condattr_setclock(&condattr, CLOCK_MONOTONIC) != 0) {
+       pthread_condattr_destroy(&condattr);
+       result = vk_startup_errorf(physical_device->instance,
+@@ -3168,6 +3180,7 @@
+                                  "pthread condattr clock setup");
+       goto fail_timeline_cond;
+    }
++#endif
+    if (pthread_cond_init(&device->timeline_cond, &condattr) != 0) {
+       pthread_condattr_destroy(&condattr);
+       result = vk_startup_errorf(physical_device->instance,
+@@ -3485,6 +3498,17 @@
+    return tu_GetInstanceProcAddr(instance, pName);
+ }
+ 
++#ifdef __APPLE__
++/* iPadOS has no Khronos loader: a consumer that opens a loader by path (the metal2vulkan runtime behind the native Metal device) opens this
++ * library and looks up the loader's name. Turnip is the only driver there, so the loader's entry is the driver's own. */
++PUBLIC
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
++vkGetInstanceProcAddr(VkInstance instance, const char *pName)
++{
++   return tu_GetInstanceProcAddr(instance, pName);
++}
++#endif
++
+ static VkResult
+ tu_add_to_heap(struct tu_device *dev, struct tu_bo *bo)
+ {
+@@ -3684,7 +3708,18 @@
+    const VkImportMemoryFdInfoKHR *fd_info =
+       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+ 
+-   if (fd_info && fd_info->handleType) {
++   const VkImportMemoryHostPointerInfoEXT *host_info =
++      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
++
++   if (host_info && host_info->handleType) {
++      if (host_info->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++          ((uintptr_t) host_info->pHostPointer | pAllocateInfo->allocationSize) & 4095) {
++         result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      } else {
++         result = tu_bo_init_host(device, &mem->bo, host_info->pHostPointer,
++                                  pAllocateInfo->allocationSize);
++      }
++   } else if (fd_info && fd_info->handleType) {
+       assert(fd_info->handleType ==
+                 VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+              fd_info->handleType ==
+@@ -3808,6 +3843,22 @@
+    return VK_SUCCESS;
+ }
+ 
++VKAPI_ATTR VkResult VKAPI_CALL
++tu_GetMemoryHostPointerPropertiesEXT(VkDevice _device,
++                                     VkExternalMemoryHandleTypeFlagBits handleType,
++                                     const void *pHostPointer,
++                                     VkMemoryHostPointerPropertiesEXT *pMemoryHostPointerProperties)
++{
++   VK_FROM_HANDLE(tu_device, device, _device);
++   if (handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++       !device->physical_device->has_host_import || ((uintptr_t) pHostPointer & 4095))
++      return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   /* Imported pages keep the owner's CPU mapping; they are offered as the plain (host-coherent) type. On Darwin the importer cleans
++    * and invalidates its own CPU caches around GPU use (NativeAdrenoAbiBoImport), as an IOSurface's owner does. */
++   pMemoryHostPointerProperties->memoryTypeBits = 1u;
++   return VK_SUCCESS;
++}
++
+ VkResult
+ tu_allocate_lazy_memory(struct tu_device *dev,
+                         struct tu_device_memory *mem)
+diff -u a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -136,6 +136,8 @@
+    uint64_t va_size;
+ 
+    bool has_cached_coherent_memory;
++   /* The kernel pins host pages as BOs (VK_EXT_external_memory_host). */
++   bool has_host_import;
+    bool has_cached_non_coherent_memory;
+    /* Index for device local, host-coherent, host-cached memory.
+     * Only set to positive index when overwriting device-local, uncached memory
+@@ -300,6 +302,7 @@
+ {
+    struct vk_device vk;
+    struct tu_instance *instance;
++   void *darwin_retire; /* Darwin KMD's bounded deferred BO retirement state. */
+ 
+    struct tu_queue *queues[TU_MAX_QUEUE_FAMILIES];
+    int queue_count[TU_MAX_QUEUE_FAMILIES];
+@@ -309,6 +312,8 @@
+    int fd;
+ 
+    struct ir3_compiler *compiler;
++   void *builtin_cache_owner;
++   struct ir3_shader_variant *builtin_variants[GLOBAL_SH_COUNT + 2];
+ 
+    /* Backup in-memory cache to be used if the app doesn't provide one */
+    struct vk_pipeline_cache *mem_cache;
+diff -u a/src/freedreno/vulkan/tu_image.cc b/src/freedreno/vulkan/tu_image.cc
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -1169,8 +1169,14 @@
+       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
+          VkMemoryDedicatedRequirements *req =
+             (VkMemoryDedicatedRequirements *) ext;
++         /* Host pointer imports carry no per-image metadata, so an image
++          * over one may be bound at any offset of a shared import.
++          */
++         const VkExternalMemoryHandleTypeFlags host_types =
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT |
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT;
+          req->requiresDedicatedAllocation =
+-            image->vk.external_handle_types != 0;
++            (image->vk.external_handle_types & ~host_types) != 0;
+          req->prefersDedicatedAllocation = req->requiresDedicatedAllocation;
+          break;
+       }
+diff -u a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
+--- a/src/freedreno/vulkan/tu_knl.cc
++++ b/src/freedreno/vulkan/tu_knl.cc
+@@ -86,6 +86,19 @@
+ }
+ 
+ VkResult
++tu_bo_init_host(struct tu_device *dev, struct tu_bo **bo, void *pointer, uint64_t size)
++{
++   if (!dev->instance->knl->bo_init_host)
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   VkResult result = dev->instance->knl->bo_init_host(dev, bo, pointer, size);
++   if (result != VK_SUCCESS)
++      return result;
++   if (!(*bo)->unique_id)
++      (*bo)->unique_id = (*bo)->gem_handle;
++   return VK_SUCCESS;
++}
++
++VkResult
+ tu_bo_init_dmabuf(struct tu_device *dev,
+                   struct tu_bo **bo,
+                   uint64_t size,
+@@ -362,6 +375,14 @@
+       mesa_logi("Found compatible device '%s'.", path);
+ 
+    return result;
++#elif defined(TU_HAS_DARWIN)
++   struct tu_instance *instance =
++      container_of(vk_instance, struct tu_instance, vk);
++
++   VkResult result = tu_knl_darwin_load(instance);
++   if (result == VK_SUCCESS && TU_DEBUG(STARTUP))
++      mesa_logi("Found the NativeAdreno kernel client.");
++   return result;
+ #else
+    return VK_ERROR_INCOMPATIBLE_DRIVER;
+ #endif
+diff -u a/src/freedreno/vulkan/tu_knl.h b/src/freedreno/vulkan/tu_knl.h
+--- a/src/freedreno/vulkan/tu_knl.h
++++ b/src/freedreno/vulkan/tu_knl.h
+@@ -58,6 +58,17 @@
+    int shared_fd;
+ #endif
+ 
++#ifdef TU_HAS_DARWIN
++   /* The NativeAdreno kernel client's buffer handle (64 bit, gem_handle is its low half) and the token that selects its
++    * CPU mapping (IOConnectMapMemory64 memory type). */
++   uint64_t darwin_handle;
++   uint32_t darwin_token;
++   /* Retained allocation extent, distinct from the caller's logical size. */
++   uint64_t darwin_alloc_size;
++   bool darwin_cacheable;
++   bool darwin_read_only;
++#endif
++
+    bool implicit_sync : 1;
+    bool never_unmap : 1;
+    bool cached_non_coherent : 1;
+@@ -140,6 +151,9 @@
+                        const char *name);
+    VkResult (*bo_init_dmabuf)(struct tu_device *dev, struct tu_bo **out_bo,
+                               uint64_t size, enum tu_bo_alloc_flags flags, int prime_fd);
++   /* Optional (VK_EXT_external_memory_host): a BO over the caller's own pages at pointer. */
++   VkResult (*bo_init_host)(struct tu_device *dev, struct tu_bo **out_bo,
++                            void *pointer, uint64_t size);
+    int (*bo_export_dmabuf)(struct tu_device *dev, struct tu_bo *bo);
+    VkResult (*bo_alloc_lazy)(struct tu_device *dev, struct tu_bo *bo);
+    VkResult (*bo_map)(struct tu_device *dev, struct tu_bo *bo, void *placed_addr);
+@@ -221,6 +235,9 @@
+ int
+ tu_bo_export_dmabuf(struct tu_device *dev, struct tu_bo *bo);
+ 
++VkResult
++tu_bo_init_host(struct tu_device *dev, struct tu_bo **bo, void *pointer, uint64_t size);
++
+ void
+ tu_bo_finish(struct tu_device *dev, struct tu_bo *bo);
+ 
+@@ -262,6 +279,7 @@
+                           struct tu_sparse_vma *vma);
+ 
+ VkResult tu_knl_kgsl_load(struct tu_instance *instance, int fd);
++VkResult tu_knl_darwin_load(struct tu_instance *instance);
+ 
+ struct _drmVersion;
+ VkResult tu_knl_drm_msm_load(struct tu_instance *instance,
+diff -u a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -1603,8 +1603,26 @@
+                                       &tu_shader_ops, application_cache_hit);
+    if (object)
+       return container_of(object, struct tu_shader, base);
+-   else
+-      return NULL;
++
++   /* A shader another pipeline cache of the device already holds (every
++    * shader made is kept in the device's own cache too, see
++    * tu_pipeline_cache_insert): an application that makes the same stages
++    * under several pipeline caches compiles them once. It was not found in
++    * the application's cache, which now takes it.
++    */
++   struct tu_device *dev = container_of(cache->base.device, struct tu_device, vk);
++   if (cache != dev->mem_cache) {
++      bool unused;
++      object = vk_pipeline_cache_lookup_object(dev->mem_cache, key_data, key_size,
++                                               &tu_shader_ops, &unused);
++      if (object) {
++         if (application_cache_hit)
++            *application_cache_hit = false;
++         object = vk_pipeline_cache_add_object(cache, object);
++         return container_of(object, struct tu_shader, base);
++      }
++   }
++   return NULL;
+ }
+ 
+ static struct tu_shader *
+@@ -1613,6 +1631,16 @@
+ {
+    struct vk_pipeline_cache_object *object =
+       vk_pipeline_cache_add_object(cache, &shader->base);
++   struct tu_device *dev = container_of(cache->base.device, struct tu_device, vk);
++   if (cache != dev->mem_cache) {
++      /* Kept in the device's cache as well, for the other pipeline caches
++       * (tu_pipeline_cache_lookup).
++       */
++      struct vk_pipeline_cache_object *shared =
++         vk_pipeline_cache_add_object(dev->mem_cache,
++                                      vk_pipeline_cache_object_ref(object));
++      vk_pipeline_cache_object_unref(&dev->vk, shared);
++   }
+    return container_of(object, struct tu_shader, base);
+ }
+ 
+@@ -1958,7 +1986,10 @@
+ 
+    if (!executable_info) {
+       cache_hit = true;
+-      bool application_cache_hit = false;
++      /* Every required shader (and retained NIR, when requested) must come
++       * from the application's cache. Starting false makes this AND reduction
++       * report a miss even when compile-forbidden creation succeeds. */
++      bool application_cache_hit = true;
+ 
+       unsigned char shader_blake3[BLAKE3_KEY_LEN + 1];
+       memcpy(shader_blake3, pipeline_blake3, sizeof(pipeline_blake3));
+@@ -1997,7 +2028,8 @@
+          cache_hit &= !!nir_shaders;
+       }
+ 
+-      if (application_cache_hit && builder->cache != builder->device->mem_cache) {
++      if (cache_hit && application_cache_hit &&
++          builder->cache != builder->device->mem_cache) {
+          pipeline_feedback.flags |=
+             VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+       }
+@@ -2854,13 +2886,16 @@
+ static unsigned
+ tu6_scissor_size(struct tu_device *dev, const struct vk_viewport_state *vp)
+ {
+-   return 1 + vp->scissor_count * 2;
++   /* A pipeline without viewport state (rasterizer discard) has no scissors: a type-4 packet of zero registers is invalid. */
++   return vp->scissor_count ? 1 + vp->scissor_count * 2 : 0;
+ }
+ 
+ template <chip CHIP>
+ void
+ tu6_emit_scissor(struct tu_cs *cs, const struct vk_viewport_state *vp)
+ {
++   if (!vp->scissor_count)
++      return;
+    tu_cs_emit_pkt4(cs, GRAS_SC_SCREEN_SCISSOR_TL(CHIP, 0).reg, vp->scissor_count * 2);
+ 
+    for (uint32_t i = 0; i < vp->scissor_count; i++) {
+diff -u a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3858,10 +3858,21 @@
+    for (unsigned i = 0; i < MAX_SETS; i++)
+       (*shader)->dynamic_descriptor_sizes[i] = -1;
+ 
+-   struct ir3_shader *ir3_shader =
+-      ir3_shader_from_nir(dev->compiler, fs_b.shader, &options);
+-   (*shader)->variant = ir3_shader_create_variant(ir3_shader, &key, false);
+-   ir3_shader_destroy(ir3_shader);
++   struct ir3_shader_variant *cached =
++      dev->builtin_variants[GLOBAL_SH_COUNT + fragment_density_map];
++   if (cached) {
++      /* The shader object owns its variant independently of the global
++       * builtin context: normal shader destruction remains unchanged. */
++      ralloc_steal(NULL, cached);
++      (*shader)->variant = cached;
++      dev->builtin_variants[GLOBAL_SH_COUNT + fragment_density_map] = NULL;
++      ralloc_free(fs_b.shader);
++   } else {
++      struct ir3_shader *ir3_shader =
++         ir3_shader_from_nir(dev->compiler, fs_b.shader, &options);
++      (*shader)->variant = ir3_shader_create_variant(ir3_shader, &key, false);
++      ir3_shader_destroy(ir3_shader);
++   }
+ 
+    return tu_upload_shader(dev, *shader);
+ }
+diff -u a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
+--- a/src/util/cache_ops_aarch64.c
++++ b/src/util/cache_ops_aarch64.c
+@@ -29,9 +29,16 @@
+ static uint32_t
+ get_ctr_el0(void)
+ {
++#if defined(__APPLE__)
++   /* Darwin does not let EL0 read CTR_EL0 (the instruction raises SIGILL, which would take down whichever system process hosts the
++    * driver). The Adreno 740 hosts are Cortex cores with 64-byte data cache lines: CWG = DminLine = 4 (16 words). A line size that is
++    * too small only costs extra cache maintenance operations; one that is too large would skip lines. */
++   return (4u << 24) | (4u << 16);
++#else
+    uint32_t ctr_el0;
+    __asm("mrs\t%x0, ctr_el0" : "=r"(ctr_el0));
+    return ctr_el0;
++#endif
+ }
+ 
+ static uint32_t
+diff -u a/src/vulkan/runtime/vk_sync.c b/src/vulkan/runtime/vk_sync.c
+--- a/src/vulkan/runtime/vk_sync.c
++++ b/src/vulkan/runtime/vk_sync.c
+@@ -422,6 +422,9 @@
+             if (result != VK_TIMEOUT)
+                return result;
+          }
++         /* Meizu21 D124: a short sleep between rounds instead of a spin of zero-timeout waits (each one a kernel call) */
++         if (os_time_get_nano() < abs_timeout_ns)
++            os_time_sleep(20);
+       } while (os_time_get_nano() < abs_timeout_ns);
+ 
+       return VK_TIMEOUT;
+diff -u a/src/vulkan/runtime/vk_sync_timeline.c b/src/vulkan/runtime/vk_sync_timeline.c
+--- a/src/vulkan/runtime/vk_sync_timeline.c
++++ b/src/vulkan/runtime/vk_sync_timeline.c
+@@ -101,7 +101,7 @@
+    struct vk_sync_timeline_state *state;
+    int ret;
+ 
+-   ASSERTED const struct vk_sync_timeline_type *ttype =
++   const struct vk_sync_timeline_type *ttype =
+       container_of(timeline->sync.type, struct vk_sync_timeline_type, sync);
+    vk_sync_timeline_type_validate(ttype);
+ 
+@@ -124,6 +124,7 @@
+    }
+ 
+    state->highest_past = state->highest_pending = initial_value;
++   state->on_point_install = ttype->on_point_install;
+    list_inithead(&state->pending_points);
+    list_inithead(&state->free_points);
+ 
+@@ -393,9 +394,13 @@
+    list_addtail(&point->link, &state->pending_points);
+ 
+    int ret = u_cnd_monotonic_broadcast(&state->cond);
++   void (*on_point_install)(struct vk_device *device) = state->on_point_install;
+ 
+    mtx_unlock(&state->mutex);
+ 
++   if (on_point_install)
++      on_point_install(device);
++
+    if (ret == thrd_error)
+       return vk_errorf(device, VK_ERROR_UNKNOWN, "cnd_broadcast failed");
+ 
+diff -u a/src/vulkan/runtime/vk_sync_timeline.h b/src/vulkan/runtime/vk_sync_timeline.h
+--- a/src/vulkan/runtime/vk_sync_timeline.h
++++ b/src/vulkan/runtime/vk_sync_timeline.h
+@@ -39,6 +39,9 @@
+ 
+    /* Type of each individual time point */
+    const struct vk_sync_type *point_sync_type;
++
++   /* Optional driver hook called after a new pending point is installed. */
++   void (*on_point_install)(struct vk_device *device);
+ };
+ 
+ struct vk_sync_timeline_type
+@@ -73,6 +76,8 @@
+ 
+    struct list_head pending_points;
+    struct list_head free_points;
++
++   void (*on_point_install)(struct vk_device *device);
+ };
+ 
+ /** Implements a timeline vk_sync type on top of a binary vk_sync
+diff -u a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <TargetConditionals.h>
+ #include "wsi_common_metal_layer.h"
+ 
+ #import <QuartzCore/CAMetalLayer.h>
+@@ -137,7 +138,9 @@
+ wsi_metal_layer_set_immediate(const CAMetalLayer *metal_layer,
+                               bool enable_immediate)
+ {
++#if TARGET_OS_OSX
+    metal_layer.displaySyncEnabled = !enable_immediate;
++#endif /* iOS layers are always display synchronised */
+ }
+ 
+ VkResult
+@@ -169,7 +172,9 @@
+       metal_layer.maximumDrawableCount = image_count;
+       metal_layer.drawableSize = (CGSize){.width = width, .height = height};
+       metal_layer.opaque = enable_opaque;
++#if TARGET_OS_OSX
+       metal_layer.displaySyncEnabled = !enable_immediate;
++#endif
+       metal_layer.pixelFormat = metal_format;
+ 
+       metal_layer.colorspace = cg_color_space;

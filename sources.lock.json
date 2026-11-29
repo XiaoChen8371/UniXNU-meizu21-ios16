@@ -1,0 +1,144 @@
+{
+  "kernel": {
+    "repository": "https://github.com/apple-oss-distributions/xnu.git",
+    "revision": "1b191cb58250d0705d8a51287127505aa4bc0789",
+    "patch": "kernel/patches/meizu21.patch",
+    "overlay": "kernel/overlay",
+    "workspace": "native/xnu-meizu21",
+    "modified_files": 118,
+    "added_files": 569
+  },
+  "bootloader": {
+    "repository": "https://github.com/UniXNU/DarwinBoot.git",
+    "revision": "85332b317ee80898fc78939ea64e6ca52d3837a3",
+    "patch": "bootloader/patches/meizu21.patch",
+    "overlay": "bootloader/overlay",
+    "workspace": "native/darwinboot-meizu21",
+    "modified_files": 5,
+    "added_files": 23
+  },
+  "graphics/runtime": {
+    "repository": "https://github.com/UniXNU/metal2vulkan.git",
+    "revision": "87a869f7fc4b73265d4812c40d8cccb6a83c7b17",
+    "patch": "graphics/runtime/patches/meizu21.patch",
+    "overlay": "graphics/runtime/overlay",
+    "workspace": "native/graphics-runtime-v2",
+    "modified_files": 3,
+    "added_files": 0
+  },
+  "graphics/turnip": {
+    "repository": "https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa",
+    "revision": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
+    "patch": "graphics/turnip/patches/meizu21.patch",
+    "overlay": "graphics/turnip/overlay",
+    "workspace": "native/mesa-meizu",
+    "modified_files": 23,
+    "added_files": 5399
+  },
+  "external": {
+    "hakios-reference": {
+      "repository": "https://github.com/oosexgang/hakios-xnu-kernel.git",
+      "revision": "63fc2b4633bac3af8e57dadab9f5a8d4cb940438",
+      "workspace": "sources/hakios-reference",
+      "patch": "external/hakios-reference.patch"
+    },
+    "UniXNU-meizu21-research": {
+      "repository": "https://github.com/lonzzi/UniXNU-houji.git",
+      "revision": "99beb109d66d24d3a1780901cb8958ec3fb24b06",
+      "workspace": "sources/UniXNU-meizu21-research",
+      "patch": "external/UniXNU-meizu21-research.patch",
+      "untracked_not_exported": [
+        "graphics/metal/AdrenoMetal/bridge/patches/0008-compile-on-the-asking-thread.patch"
+      ]
+    },
+    "uefi-meizu21-native": {
+      "repository": "https://github.com/loolooc/uefi-sheng.git",
+      "revision": "322f2c44031c5dc764c9862edacbe21eb33c645c",
+      "workspace": "sources/uefi-meizu21-native",
+      "patch": "external/uefi-meizu21-native.patch",
+      "untracked_not_exported": [
+        "Platforms/Meizu/meizu21Pkg/Binaries/Meizu21XnuLoader.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ChipInfo/ChipInfo.depex",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ChipInfo/ChipInfo.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ChipInfo/ChipInfo.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ClockDxe/ClockDxe.depex",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ClockDxe/ClockDxe.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ClockDxe/ClockDxe.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/CmdDbDxe/CmdDbDxe.depex",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/CmdDbDxe/CmdDbDxe.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/CmdDbDxe/CmdDbDxe.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/DALSys/DALSys.depex",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/DALSys/DALSys.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/DALSys/DALSys.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/EnvDxeEnhanced/EnvDxeEnhanced.depex",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/EnvDxeEnhanced/EnvDxeEnhanced.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/EnvDxeEnhanced/EnvDxeEnhanced.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/HALIOMMU/HALIOMMU.depex",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/HALIOMMU/HALIOMMU.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/HALIOMMU/HALIOMMU.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/HWIODxeDriver/HWIODxeDriver.depex",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/HWIODxeDriver/HWIODxeDriver.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/HWIODxeDriver/HWIODxeDriver.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ICBDxe/ICBDxe.depex",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ICBDxe/ICBDxe.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ICBDxe/ICBDxe.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/NpaDxe/NpaDxe.depex",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/NpaDxe/NpaDxe.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/NpaDxe/NpaDxe.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/PlatformInfoDxeDriver/PlatformInfoDxeDriver.depex",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/PlatformInfoDxeDriver/PlatformInfoDxeDriver.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/PlatformInfoDxeDriver/PlatformInfoDxeDriver.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/PwrUtilsDxe/PwrUtilsDxe.depex",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/PwrUtilsDxe/PwrUtilsDxe.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/PwrUtilsDxe/PwrUtilsDxe.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/RpmhDxe/RpmhDxe.depex",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/RpmhDxe/RpmhDxe.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/RpmhDxe/RpmhDxe.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ScmDxeCompat/ScmDxeCompat.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ScmDxeCompat/ScmDxeCompat.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ShmBridgeDxeLA/ShmBridgeDxeLA.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ShmBridgeDxeLA/ShmBridgeDxeLA.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/SmemDxe/SmemDxe.depex",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/SmemDxe/SmemDxe.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/SmemDxe/SmemDxe.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/UFSDxe/UFSDxe.depex",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/UFSDxe/UFSDxe.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/UFSDxe/UFSDxe.inf",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ULogDxe/ULogDxe.depex",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ULogDxe/ULogDxe.efi",
+        "Platforms/Meizu/meizu21Pkg/Binaries/Stock/ULogDxe/ULogDxe.inf"
+      ]
+    },
+    "Ath12kWifi": {
+      "repository": "https://github.com/UniXNU/Ath12kWifi.git",
+      "revision": "5f7f5a8a9f02f7ab45ed10a2f226e348c519a838",
+      "workspace": "sources/Ath12kWifi",
+      "patch": "external/Ath12kWifi.patch",
+      "untracked_not_exported": [
+        "src/nw_mainline.c.d399",
+        "src/nw_wifi.c.orig",
+        "tools/__pycache__/source_fragments.cpython-312.pyc"
+      ]
+    },
+    "UniXNU": {
+      "repository": "https://github.com/UniXNU/UniXNU.git",
+      "revision": "04573c510c5fd4892ca6948739389141cc9e05f5",
+      "workspace": "sources/UniXNU"
+    },
+    "vulkan-headers-meizu": {
+      "repository": "https://github.com/KhronosGroup/Vulkan-Headers.git",
+      "revision": "88487f687f3100ebe1d3559a8a34d971ee85b977",
+      "workspace": "sources/vulkan-headers-meizu"
+    },
+    "Mu_Basecore": {
+      "repository": "https://github.com/microsoft/mu_basecore.git",
+      "revision": "cfb93724a06ff86ff5ba971413368a7809ee42a5",
+      "workspace": "sources/Mu_Basecore"
+    },
+    "AdrenoMetal-upstream": {
+      "repository": "https://github.com/UniXNU/AdrenoMetal.git",
+      "revision": "a0f0287be80a5d8aef5c6b97a6cab62129e152bd",
+      "workspace": "sources/AdrenoMetal-upstream"
+    }
+  }
+}

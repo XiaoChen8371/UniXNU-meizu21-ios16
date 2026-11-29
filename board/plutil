@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+import plistlib,sys
+args=sys.argv[1:];path=args[-1]
+with open(path,'rb') as f:data=plistlib.load(f)
+if '-convert' in args:
+ fmt={'binary1':plistlib.FMT_BINARY,'xml1':plistlib.FMT_XML}[args[args.index('-convert')+1]]
+ with open(path,'wb') as f:plistlib.dump(data,f,fmt=fmt)

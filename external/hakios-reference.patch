@@ -1,0 +1,798 @@
+diff --git a/userland/build.sh b/userland/build.sh
+index c604123..cc8630a 100755
+--- a/userland/build.sh
++++ b/userland/build.sh
+@@ -563,6 +563,17 @@ done
+ [ -d big ] && SYSTEM=1          # (the links point into it: it is made again with them)
+ # the image: zlib where it saves room (a small file whole in its attribute, as Apple keeps them); fw/
+ # as it is, which the kernel's drivers use where it lies in memory (drivers/storage/hakios.image.c)
++# A developer's umask may be 0002. The generated root is executable code and
++# launchd configuration, not a shared work directory; launchd rejects group-
++# writable ancestors/plists even though the APFS builder assigns uid/gid 0.
++python3 - <<'PY'
++import os, stat
++for directory, dirs, files in os.walk('root', followlinks=False):
++    for path in [directory] + [os.path.join(directory, n) for n in files]:
++        st = os.lstat(path)
++        if not stat.S_ISLNK(st.st_mode):
++            os.chmod(path, stat.S_IMODE(st.st_mode) & ~0o022)
++PY
+ python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs redwood=root | tail -1
+ [ -z "$CHECK" ] || ../tools/apfs/check-image.sh root.apfs redwood=root
+ 
+diff --git a/xnu/files/osfmk/arm64/gic_v3_irq.c b/xnu/files/osfmk/arm64/gic_v3_irq.c
+index 63ffd4b..529d8c2 100644
+--- a/xnu/files/osfmk/arm64/gic_v3_irq.c
++++ b/xnu/files/osfmk/arm64/gic_v3_irq.c
+@@ -80,6 +80,7 @@
+ 
+ static vm_offset_t gicd_base, gicr_base;
+ static vm_size_t   gicr_size;
++static vm_size_t   gicr_stride = GICR_FRAME_SIZE;
+ static vm_offset_t gicr_cpu_base[MAX_CPUS]; /* each processor's redistributor frame */
+ 
+ /*
+@@ -399,7 +400,8 @@ gic_find_redistributor(void)
+ 	/* GICR_TYPER[63:32] packs Aff3.Aff2.Aff1.Aff0 */
+ 	uint32_t affinity = (uint32_t)(((mpidr >> 32) & 0xff) << 24 | (mpidr & 0xffffff));
+ 
+-	for (vm_offset_t frame = gicr_base; frame + GICR_FRAME_SIZE <= gicr_base + gicr_size; frame += GICR_FRAME_SIZE) {
++	for (vm_size_t offset = 0; offset <= gicr_size - GICR_FRAME_SIZE; offset += gicr_stride) {
++		vm_offset_t frame = gicr_base + offset;
+ 		uint64_t typer = *(volatile uint64_t *)(frame + GICR_TYPER);
+ 
+ 		if ((uint32_t)(typer >> 32) == affinity) {
+@@ -437,6 +439,16 @@ gic_v3_irq_cpu_init(void)
+ 		gicd_base = ml_io_map(soc_base + reg[0], reg[1]);
+ 		gicr_base = ml_io_map(soc_base + reg[2], reg[3]);
+ 		gicr_size = reg[3];
++		/* SM8650 uses 256 KB between redistributors, unlike QEMU/SC7280.
++		 * The Apple-format DT carries native-endian 64-bit quantities. */
++		if (SecureDTGetProperty(entry, "redistributor-stride", &prop, &prop_size) == kSuccess) {
++			if (prop_size != sizeof(uint64_t)) panic("gic: invalid redistributor-stride size");
++			gicr_stride = *(uint64_t const *)prop;
++		}
++		if (gicr_size < GICR_FRAME_SIZE || gicr_stride < GICR_FRAME_SIZE ||
++		    gicr_stride > gicr_size || (gicr_stride & 0xffff) != 0) {
++			panic("gic: invalid redistributor size/stride");
++		}
+ 		if (gicd_base == 0 || gicr_base == 0) {
+ 			panic("gic: cannot map the distributor/redistributor");
+ 		}
+diff --git a/xnuloader/efi.h b/xnuloader/efi.h
+index 2d35c83..bf41d84 100644
+--- a/xnuloader/efi.h
++++ b/xnuloader/efi.h
+@@ -55,12 +55,15 @@ typedef struct {
+ 	void *install_protocol_interface, *reinstall_protocol_interface, *uninstall_protocol_interface;
+ 	efi_status (EFIAPI *handle_protocol)(efi_handle h, const efi_guid *guid, void **iface);
+ 	void *reserved, *register_protocol_notify, *locate_handle, *locate_device_path, *install_configuration_table;
+-	void *load_image, *start_image, *exit, *unload_image;
++	efi_status (EFIAPI *load_image)(uint8_t policy, efi_handle parent, void *path, void *buffer, uint64_t bytes, efi_handle *image);
++	efi_status (EFIAPI *start_image)(efi_handle image, uint64_t *exit_size, char16 **exit_data);
++	void *exit, *unload_image;
+ 	efi_status (EFIAPI *exit_boot_services)(efi_handle image, uint64_t map_key);
+ 	void *get_next_monotonic_count;
+ 	efi_status (EFIAPI *stall)(uint64_t microseconds);
+ 	efi_status (EFIAPI *set_watchdog_timer)(uint64_t timeout, uint64_t code, uint64_t size, char16 *data);
+-	void *connect_controller, *disconnect_controller, *open_protocol, *close_protocol, *open_protocol_information;
++	efi_status (EFIAPI *connect_controller)(efi_handle controller, efi_handle *drivers, void *remaining_path, uint8_t recursive);
++	void *disconnect_controller, *open_protocol, *close_protocol, *open_protocol_information;
+ 	void *protocols_per_handle;
+ 	efi_status (EFIAPI *locate_handle_buffer)(int type, const efi_guid *guid, void *key, uint64_t *count, efi_handle **buf);
+ 	efi_status (EFIAPI *locate_protocol)(const efi_guid *guid, void *registration, void **iface);
+diff --git a/xnuloader/loader.c b/xnuloader/loader.c
+index 422f9d3..3cbefe1 100644
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -11,6 +11,43 @@
+  */
+ #include "efi.h"
+ #include "identity.h"         /* who Darwin shall think we are: from the iPhone's own device tree (mkidentity.py) */
++#if defined(MEIZU21_SYSTEM_ROOT) && defined(MEIZU21_BRINGUP)
++#include "stock-io-table.h"
++#endif
++#ifdef MEIZU21_QR_LOG
++#include "meizu-log-export.h"
++#if defined(MEIZU21_UFS_WAKE)
++#define MEIZU_TEST_LABEL "v19-ufs-active"
++#elif defined(MEIZU21_STORAGE_CLOCK_POLICY)
++#define MEIZU_TEST_LABEL "v18-storage-clock"
++#elif defined(MEIZU21_CLOCK_TRACE)
++#define MEIZU_TEST_LABEL "v17-internal"
++#elif defined(MEIZU21_CLOCK_BSP)
++#define MEIZU_TEST_LABEL "v16"
++#elif defined(MEIZU21_CLOCK_MAP)
++#define MEIZU_TEST_LABEL "v15"
++#elif defined(MEIZU21_NPA_ULOG)
++#define MEIZU_TEST_LABEL "v14"
++#elif defined(MEIZU21_XBL_DT)
++#define MEIZU_TEST_LABEL "v13"
++#elif defined(MEIZU21_SCM_CHIPINFO)
++#define MEIZU_TEST_LABEL "v12"
++#elif defined(MEIZU21_SHM_BRIDGE)
++#define MEIZU_TEST_LABEL "v11"
++#elif defined(MEIZU21_XBL_HANDOFF)
++#define MEIZU_TEST_LABEL "v10"
++#elif defined(MEIZU21_SYSTEM_ROOT)
++#define MEIZU_TEST_LABEL "v9"
++#elif defined(MEIZU21_HIGHMEM)
++#define MEIZU_TEST_LABEL "v8"
++#elif defined(MEIZU21_QR_V7)
++#define MEIZU_TEST_LABEL "v7"
++#else
++#define MEIZU_TEST_LABEL "v6"
++#endif
++#else
++#define MEIZU_TEST_LABEL "v5"
++#endif
+ 
+ /* ------------------------------------------------------------------------ */
+ /* Fixed conventions shared with the boot shim, the packer and the kernel   */
+@@ -24,7 +61,9 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
+ #define KERNEL_VIRT_BASE    0xFFFFFFF004000000ULL /* boot_args.virtBase */
+ #define KERNEL_LINK_OFFSET  0x03000000ULL         /* kernel text sits 48 MB above the base */
+ #define BASE_ALIGN          0x02000000ULL         /* 32 MB: L2 block size with 16K pages */
++#ifndef MAX_MEM_SIZE
+ #define MAX_MEM_SIZE        0x180000000ULL        /* 6 GB; the kernel's bootstrap page tables cover 8 */
++#endif
+ /*
+  * A root image too big for the payload area is placed here, at a fixed
+  * offset inside the kernel's memory window, once; it then survives any
+@@ -39,7 +78,20 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
+ #define PANIC_LOG_SIZE      0x80000u
+ #define NVRAM_BANK_SIZE     0x2000u
+ #define PANIC_LOG_BASE      (PAYLOAD_BASE + PAYLOAD_MAX_SIZE - 0x100000ULL)
++#ifdef MEIZU21_BRINGUP
++/* F3800000 begins trust_ui_vm in this phone's measured Android DT. */
++#define PAYLOAD_MAX_SIZE    0x03800000ULL
++#ifdef MEIZU21_HIGHMEM
++/* One complete 6 GB bank from this phone's /memory, above 32-bit PA. */
++#define MEIZU_WINDOW_BASE   0x980000000ULL
++#define MEIZU_WINDOW_SIZE   0x180000000ULL
++#else
++#define MEIZU_WINDOW_BASE   0xB0000000ULL
++#define MEIZU_WINDOW_SIZE   0x24000000ULL
++#endif
++#else
+ #define PAYLOAD_MAX_SIZE    0x04000000ULL         /* RAM reserved for the payload in the UEFI memory map */
++#endif
+ 
+ /* ------------------------------------------------------------------------ */
+ /* XNU structures (pexpert/pexpert/arm64/boot.h, mach-o/loader.h)           */
+@@ -84,6 +136,15 @@ struct segment_command_64 {
+ static efi_system_table *ST;
+ static efi_boot_services *BS;
+ static efi_handle IMAGE;
++#ifdef MEIZU21_SYSTEM_ROOT
++static int meizu_system_selected;
++#ifdef MEIZU21_BRINGUP
++static int meizu_stock_ufs_ready;
++#endif
++#endif
++#ifdef MEIZU21_QR_LOG
++static int meizu_payload_owned;
++#endif
+ 
+ static char log_buf[32768];
+ static uint32_t log_len;
+@@ -176,6 +237,9 @@ static int screen_quiet;
+  */
+ static int screen_quiet_before_run;
+ 
++#ifdef MEIZU21_QUIET
++static int meizu_loud;   /* D439: nothing on the screen unless the loader stops */
++#endif
+ static void
+ put_char(char c)
+ {
+@@ -184,7 +248,11 @@ put_char(char c)
+ 	if (log_len < sizeof(log_buf) - 1) {
+ 		log_buf[log_len++] = c;
+ 	}
++#ifdef MEIZU21_QUIET
++	if (ST->con_out != NULL && !screen_quiet && meizu_loud) {
++#else
+ 	if (ST->con_out != NULL && !screen_quiet) {
++#endif
+ 		if (c == '\n') {
+ 			w[0] = '\r', w[1] = '\n';
+ 		} else {
+@@ -264,6 +332,10 @@ clean_dcache(uint64_t start, uint64_t end)
+ static efi_block_io *
+ find_log_partition(void)
+ {
++#ifdef MEIZU21_BRINGUP
++	/* This firmware has no validated UFS stack. Keep logs in RAM/console. */
++	return NULL;
++#endif
+ 	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
+ 	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
+ 	static const char16 want[] = LOG_PARTITION;
+@@ -320,13 +392,30 @@ static void
+ compose_logs(const char *klog, uint64_t klog_len)
+ {
+ 	static const char sep[] = "\n== KERNEL LOG ==\n", end[] = "\n== END OF LOG ==\n";
+-	uint64_t n = log_len;
++	uint64_t n = 0;
+ 
+ 	staged_data = out_buf;
+ 	memset(out_buf, 0, sizeof(out_buf));
+-	memcpy(out_buf, log_buf, log_len);
++#ifdef MEIZU21_QR_LOG
++	if (meizu_payload_owned) {
++		const volatile uint32_t *header = (const volatile uint32_t *)(uintptr_t)0xF3400000;
++		if (header[0] == 0x364C5A4D && header[1] <= 0x40000 - 16) {
++			static const char title[] = "== RETAINED UEFI SERIAL LOG ==\n";
++			memcpy(out_buf, title, sizeof(title)-1);n += sizeof(title)-1;
++			uint32_t size = header[1];
++			memcpy(out_buf+n, (const void *)(header+4), size);n += size;
++			if (header[2]) {
++				static const char lost[] = "\nUEFI LOG TRUNCATED: capture buffer overflowed\n";
++				memcpy(out_buf+n,lost,sizeof(lost)-1);n += sizeof(lost)-1;
++			}
++		}
++	}
++#endif
++	memcpy(out_buf+n, log_buf, log_len);n += log_len;
+ 	if (klog != NULL) {
+ 		if (klog_len > sizeof(out_buf) - n - 8192) {
++			static const char lost[] = "\nKERNEL LOG TRUNCATED: export buffer capacity\n";
++			memcpy(out_buf+n,lost,sizeof(lost)-1);n += sizeof(lost)-1;
+ 			klog_len = sizeof(out_buf) - n - 8192;
+ 		}
+ 		memcpy(out_buf + n, sep, sizeof(sep) - 1);
+@@ -554,6 +643,7 @@ struct platform {
+ 	const char *name;
+ 	uint64_t io_base, io_size;       /* one window covering the SoC peripherals */
+ 	uint64_t gic_dist, gic_redist;   /* GICv3 */
++	uint64_t gic_redist_size, gic_redist_stride; /* 0: reference defaults */
+ 	uint64_t uart;                   /* PL011, 0 if none */
+ 	int psci_hvc;                    /* the firmware's power interface is called with HVC, not SMC */
+ 	int log_other_cpu;               /* keep notes in the log partition while a kernel starts on another core */
+@@ -588,6 +678,58 @@ static const struct platform platform_redwood = {
+ 	.small_cores = 0x0f,
+ };
+ 
++#ifdef MEIZU21_BRINGUP
++static const struct platform platform_meizu21 = {
++	.name = "meizu21-sm8650", .io_base = 0x00400000, .io_size = 0x3FC00000,
++	.gic_dist = 0x17100000, .gic_redist = 0x17180000,
++	.gic_redist_size = 0x200000, .gic_redist_stride = 0x40000,
++	.uart = 0, .psci_hvc = 0, .cores = 8, .core_shift = 8,
++};
++
++/* Only use ranges explicitly set aside as LoaderData by our matching FD.
++ * Accept split descriptors, reject gaps, other types and unchecked memory. */
++static int
++meizu_owned_range(uint64_t base, uint64_t bytes)
++{
++	static uint8_t map[65536];
++	uint64_t size = sizeof(map), key, step, end = base + bytes, cursor = base;
++	uint32_t version;
++	if (end < base || EFI_ERROR(BS->get_memory_map(&size, map, &key, &step, &version)) ||
++	    step < sizeof(efi_memory_descriptor)) return 0;
++	while (cursor < end) {
++		uint64_t next = cursor;
++		for (uint64_t off = 0; off + step <= size; off += step) {
++			efi_memory_descriptor *d = (void *)(map + off);
++			if (d->pages > (~0ULL >> 12)) return 0;
++			uint64_t hi = d->phys_start + (d->pages << 12);
++			if (hi < d->phys_start) return 0;
++			if (d->type == EfiLoaderData && (d->attribute & 8) &&
++			    d->phys_start <= cursor && hi > next) next = hi;
++		}
++		if (next == cursor) return 0;
++		cursor = next;
++	}
++	return 1;
++}
++
++#ifdef MEIZU21_QR_LOG
++static void meizu_qr_loop(void);
++#endif
++static void
++meizu_hold(void)
++{
++#ifdef MEIZU21_QUIET
++	meizu_loud = 1;
++#endif
++	print("\nMEIZU21 %s STOP: keep this screen for diagnosis.\n", MEIZU_TEST_LABEL);
++	print("Long-press power to restart; restore original boot_b in fastboot.\n");
++#ifdef MEIZU21_QR_LOG
++	meizu_qr_loop();
++#endif
++	for (;;) BS->stall(1000000);
++}
++#endif
++
+ /* ------------------------------------------------------------------------ */
+ 
+ static void
+@@ -595,6 +737,9 @@ reboot(void)
+ {
+ 	hc_take_back("before the reset");
+ 	flush_log();
++#ifdef MEIZU21_BRINGUP
++	meizu_hold();
++#endif
+ 	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+ 	for (;;) {
+ 	}
+@@ -2528,6 +2673,9 @@ exception_handler(int64_t type, uint64_t *ctx)
+ 	print("loader image base %x (elr offset %x)\n", (uint64_t)(uintptr_t)&__ImageBase,
+ 	    ctx[EXC_CTX_ELR] - (uint64_t)(uintptr_t)&__ImageBase);
+ 	flush_log();
++#ifdef MEIZU21_BRINGUP
++	meizu_hold();
++#endif
+ 	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+ 	for (;;) {
+ 	}
+@@ -2565,6 +2713,8 @@ struct payload_info {
+ 	uint64_t resident_rd;           /* size of a root image the host put at the resident address */
+ 	const uint8_t *resident;        /* ... or one the payload carries, which the loader puts there itself */
+ 	uint32_t resident_size;
++	const uint8_t *startup;        /* full Darwin startup APFS; only selected once the system root is loaded */
++	uint32_t startup_size;
+ 	const char *kernel_version;     /* kernel.ver: the version of the kernel in this payload (tools/kernel-version.py) */
+ 	int usb_mode;
+ };
+@@ -2628,6 +2778,9 @@ parse_payload(struct payload_info *pi, int verbose)
+ 		if (str_eq(e->name, "ramdisk")) {
+ 			pi->ramdisk = p + sizeof(*e);             /* becomes /dev/md0, the root device */
+ 			pi->ramdisk_size = e->size;
++		} else if (str_eq(e->name, "startup")) {
++			pi->startup = p + sizeof(*e);
++			pi->startup_size = e->size;
+ 		} else if (str_eq(e->name, "kernel")) {
+ 			pi->kernel = p + sizeof(*e);
+ 			pi->kernel_size = e->size;
+@@ -2761,6 +2914,16 @@ print_memory_map(void)
+ static int
+ choose_window(const struct payload_info *pi)
+ {
++#ifdef MEIZU21_BRINGUP
++	if (pi->forced_base != 0 || !meizu_owned_range(MEIZU_WINDOW_BASE, MEIZU_WINDOW_SIZE)) {
++		print("Meizu: missing dedicated XNU LoaderData window; refusing handoff\n");
++		return 0;
++	}
++	win_base = MEIZU_WINDOW_BASE;
++	win_size = MEIZU_WINDOW_SIZE;
++	print("Meizu reserved phys window %x size %x\n", win_base, win_size);
++	return 1;
++#endif
+ 	static uint8_t map_buf[65536];
+ 	uint64_t map_size = sizeof(map_buf), map_key, desc_size;
+ 	uint32_t desc_ver;
+@@ -2815,6 +2978,268 @@ choose_window(const struct payload_info *pi)
+ 	return 1;
+ }
+ 
++#if defined(MEIZU21_SYSTEM_ROOT) && defined(MEIZU21_BRINGUP)
++typedef struct meizu_fv2 {
++	void *get_attributes, *set_attributes, *read_file;
++	efi_status (EFIAPI *read_section)(struct meizu_fv2 *, const efi_guid *, uint8_t, uint64_t, void **, uint64_t *, uint32_t *);
++} meizu_fv2;
++
++#ifdef MEIZU21_CLOCK_TRACE
++#include "meizu-clock-trace.h"
++static void
++clock_trace_report(unsigned index, unsigned after, uint64_t result)
++{
++#ifdef MEIZU21_STORAGE_CLOCK_POLICY
++    if (index == 6 && !after) {
++        unsigned disabled = clock_storage_policy();
++        print("clock: storage profile CESTA camera/PCIe entries disabled=%d; UFS clocks retained\n", (uint64_t)disabled);
++    }
++#endif
++	print("CLOCK STAGE %d/9 %s %s result=%x\n", (uint64_t)index+1,
++	    clock_stages[index].name, after ? "LEAVE" : "ENTER", result);
++	flush_log();
++}
++#endif
++
++#ifdef MEIZU21_UFS_WAKE
++#include "meizu-ufs-wake.h"
++static void
++ufs_wake_report(unsigned stage, int result)
++{
++    static const char *names[] = {"initial TUR", "START STOP ACTIVE", "retry TUR"};
++    print("UFS WAKE %s result=%x\n", names[stage], (uint64_t)(int64_t)result);
++    flush_log();
++}
++#endif
++
++static void
++meizu_start_stock_io(void)
++{
++	static const efi_guid fv_guid = {0x220e73b6,0x6bdb,0x4413,{0x84,0x05,0xb9,0x74,0xb1,0x08,0x61,0x9a}};
++	efi_handle *handles;
++	uint64_t count = 0;
++	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &fv_guid, NULL, &count, &handles))) return;
++	for (unsigned image = 0; image < sizeof(meizu_stock_images)/sizeof(meizu_stock_images[0]); image++) {
++#ifdef MEIZU21_NPA_ULOG
++		if (str_eq(meizu_stock_images[image].name, "NpaDxe")) {
++			static const efi_guid ulog_guid = {0x93a824b1,0xf77c,0x4880,{0xad,0x95,0xe7,0xbc,0x63,0x4f,0x90,0x51}};
++			void *ulog = NULL;
++			efi_status us = BS->locate_protocol(&ulog_guid, NULL, &ulog);
++			print("stock-io: NPA ULog protocol status=%x interface=%x\n", us, (uint64_t)(uintptr_t)ulog);
++			if (EFI_ERROR(us)) {
++				print("stock-io: ULog unavailable; stop power initialization and retain logs\n");
++				break;
++			}
++		}
++#endif
++#ifdef MEIZU21_XBL_DT
++		if (str_eq(meizu_stock_images[image].name, "HALIOMMU")) {
++			static const efi_guid dt_guid = {0x0389b776,0x625f,0x11eb,{0x83,0xbe,0xc7,0x41,0xa9,0x13,0xde,0x34}};
++			void *dt = NULL;
++			efi_status ds = BS->locate_protocol(&dt_guid, NULL, &dt);
++			uint64_t blob = 0;
++			uint32_t length = 0;
++			for (uint64_t p = 0x81a00000; p + 40 <= 0x81a40000; p += 4) {
++				const uint8_t *header = (const uint8_t *)(uintptr_t)p;
++				if (memcmp(header, "\xd0\x0d\xfe\xed", 4) != 0) continue;
++				length = ((uint32_t)header[4] << 24) | ((uint32_t)header[5] << 16) | ((uint32_t)header[6] << 8) | header[7];
++				if (length >= 40 && length <= 0x81a40000 - p) { blob = p; break; }
++			}
++			print("stock-io: HALIOMMU DT protocol status=%x interface=%x FDT=%x bytes=%x\n", ds, (uint64_t)(uintptr_t)dt, blob, (uint64_t)length);
++			if (EFI_ERROR(ds) || !blob) {
++				print("stock-io: XBL DT unavailable; stop storage initialization and retain logs\n");
++				break;
++			}
++		}
++#endif
++#ifdef MEIZU21_SHM_BRIDGE
++		if (str_eq(meizu_stock_images[image].name, "ScmDxeCompat")) {
++			static const efi_guid shm_guid = {0x9c1eb71f,0xdd6c,0x4ed5,{0x9f,0x6a,0x5c,0xc0,0xca,0x78,0x9f,0x16}};
++			void *bridge = NULL;
++			efi_status dependency = BS->locate_protocol(&shm_guid, NULL, &bridge);
++			print("stock-io: SCM SHM bridge status=%x interface=%x\n", dependency, (uint64_t)(uintptr_t)bridge);
++			if (EFI_ERROR(dependency)) {
++				print("stock-io: missing SHM bridge; stop I/O initialization and retain logs\n");
++				break;
++			}
++#ifdef MEIZU21_SCM_CHIPINFO
++			static const efi_guid chip_guid = {0xb0760469,0x970c,0x487a,{0xa4,0xb5,0x28,0xdb,0x7b,0x45,0xce,0xf1}};
++			void *chip = NULL;
++			dependency = BS->locate_protocol(&chip_guid, NULL, &chip);
++			print("stock-io: SCM ChipInfo status=%x interface=%x\n", dependency, (uint64_t)(uintptr_t)chip);
++			if (EFI_ERROR(dependency)) break;
++			typedef efi_status (EFIAPI *get_chip_family)(void *, uint32_t *);
++			get_chip_family family_fn = *(get_chip_family *)((uint8_t *)chip + 0x30);
++			uint32_t family = 0;
++			dependency = family_fn(chip, &family);
++			print("stock-io: SCM GetChipFamily status=%x family=%x\n", dependency, (uint64_t)family);
++			if (EFI_ERROR(dependency)) break;
++#endif
++		}
++#endif
++		void *buffer = NULL;
++		uint64_t bytes = 0;
++		uint32_t authentication = 0;
++		efi_status status = EFI_ERROR_BIT | 14;
++		for (uint64_t i = 0; i < count; i++) {
++			meizu_fv2 *fv;
++			if (EFI_ERROR(BS->handle_protocol(handles[i], &fv_guid, (void **)&fv))) continue;
++			status = fv->read_section(fv, &meizu_stock_images[image].guid, 0x10, 0, &buffer, &bytes, &authentication);
++			if (!EFI_ERROR(status)) break;
++		}
++		print("stock-io: %s section=%x bytes=%d\n", meizu_stock_images[image].name, status, bytes);
++		if (EFI_ERROR(status)) continue;
++		efi_handle loaded;
++#ifdef MEIZU21_CLOCK_TRACE
++		if (str_eq(meizu_stock_images[image].name, "ClockDxe")) {
++			int patched = clock_trace_prepare(buffer, bytes);
++			print("clock: original function call tracing prepared=%d\n", (uint64_t)patched);
++			if (!patched) { BS->free_pool(buffer); break; }
++		}
++#endif
++#ifdef MEIZU21_UFS_WAKE
++        if (str_eq(meizu_stock_images[image].name, "UFSDxe")) {
++            int patched = ufs_wake_prepare(buffer, bytes);
++            print("ufs: device-WLUN ACTIVE recovery prepared=%d\n", (uint64_t)patched);
++            if (!patched) { BS->free_pool(buffer); break; }
++        }
++#endif
++		status = BS->load_image(0, IMAGE, NULL, buffer, bytes, &loaded);
++		BS->free_pool(buffer);
++		print("stock-io: %s LoadImage=%x\n", meizu_stock_images[image].name, status);
++		if (EFI_ERROR(status)) continue;
++#ifdef MEIZU21_CLOCK_TRACE
++		if (str_eq(meizu_stock_images[image].name, "ClockDxe")) {
++			static const efi_guid image_guid = EFI_LOADED_IMAGE_GUID;
++			void *info = NULL;
++			status = BS->handle_protocol(loaded, &image_guid, &info);
++			if (EFI_ERROR(status)) { print("clock: loaded image metadata unavailable %x\n", status); break; }
++			/* EFI_LOADED_IMAGE_PROTOCOL.ImageBase follows LoadOptions at 0x40. */
++			clock_trace_image = *(uint64_t *)((uint8_t *)info + 0x40);
++			print("clock: traced image base=%x; original stage functions retained\n", clock_trace_image);
++		}
++#endif
++#ifdef MEIZU21_UFS_WAKE
++        if (str_eq(meizu_stock_images[image].name, "UFSDxe")) {
++            static const efi_guid image_guid = EFI_LOADED_IMAGE_GUID;
++            void *info = NULL;
++            status = BS->handle_protocol(loaded, &image_guid, &info);
++            if (EFI_ERROR(status)) break;
++            ufs_wake_image = *(uint64_t *)((uint8_t *)info + 0x40);
++            print("ufs: wake recovery image base=%x\n", ufs_wake_image);
++        }
++#endif
++		flush_log();
++#ifdef MEIZU21_CLOCK_MAP
++		if (str_eq(meizu_stock_images[image].name, "ClockDxe")) {
++			uint64_t control = 0, since = 0;
++			uint64_t before = smc_call(VIRT_WDT_STATUS, 0, 0, &control, &since);
++			print("clock: watchdog before ret=%x control=%x since=%x\n", before, control, since);
++			/* Own-phone SEC WDogDisable (A7033730 -> A702B720)
++			 * uses this exact hypervisor control call and argument. */
++			uint64_t disable = smc_call(VIRT_WDT_CONTROL, 2, 0, NULL, NULL);
++			uint64_t after = smc_call(VIRT_WDT_STATUS, 0, 0, &control, &since);
++			print("clock: watchdog disable ret=%x after ret=%x control=%x since=%x\n", disable, after, control, since);
++			install_exception_hook();
++#ifdef MEIZU21_CLOCK_BSP
++            print("clock: all eight original BSP HWIO windows mapped; entering ClockDxe\n");
++#else
++            print("clock: six DT clock-controller windows mapped; entering ClockDxe\n");
++#endif
++			flush_log();
++		}
++#endif
++		status = BS->start_image(loaded, NULL, NULL);
++		print("stock-io: %s StartImage=%x\n", meizu_stock_images[image].name, status);
++#ifdef MEIZU21_SCM_CHIPINFO
++		if (str_eq(meizu_stock_images[image].name, "ScmDxeCompat") && EFI_ERROR(status)) {
++			print("stock-io: SCM failed; stop dependent storage drivers and retain logs\n");
++			break;
++		}
++#endif
++		if (str_eq(meizu_stock_images[image].name, "UFSDxe") && !EFI_ERROR(status)) meizu_stock_ufs_ready = 1;
++	}
++	BS->free_pool(handles);
++}
++#endif
++
++#ifdef MEIZU21_SYSTEM_ROOT
++/* MZIOSR01 header at LBA 0, APFS at byte 4096. Only reads through UEFI.
++ * DMA stays in our low-address buffer; CPU copies into the high RAM bank. */
++static uint64_t
++meizu_load_system_root(uint64_t destination, uint64_t capacity)
++{
++#ifdef MEIZU21_BRINGUP
++	if (!meizu_stock_ufs_ready) {
++		print("Meizu root: UFSDxe did not initialize; retaining minimal userspace\n");
++		return 0;
++	}
++#endif
++	static const efi_guid block_guid = EFI_BLOCK_IO_GUID, part_guid = EFI_PARTITION_INFO_GUID;
++	static const char16 name[] = u"userdata";
++	efi_handle *handles = NULL;
++	uint64_t count = 0;
++	efi_status status = BS->locate_handle_buffer(ByProtocol, &block_guid, NULL, &count, &handles);
++	print("Meizu root: BlockIo handles=%d status=%x\n", count, status);
++	if (!EFI_ERROR(status)) {
++		for (uint64_t i = 0; i < count; i++) BS->connect_controller(handles[i], NULL, NULL, 1);
++		BS->free_pool(handles);
++	}
++	count = 0;
++	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles))) return 0;
++	efi_block_io *device = NULL;
++	for (uint64_t i = 0; i < count; i++) {
++		efi_partition_info *part;
++		if (EFI_ERROR(BS->handle_protocol(handles[i], &part_guid, (void **)&part)) || part->type != 2) continue;
++		if (memcmp(part->name, name, sizeof(name)) != 0) continue;
++		if (!EFI_ERROR(BS->handle_protocol(handles[i], &block_guid, (void **)&device))) break;
++	}
++	BS->free_pool(handles);
++	if (device == NULL || device->media == NULL || !device->media->present) {
++		print("Meizu root: userdata BlockIo unavailable\n");
++		return 0;
++	}
++	uint64_t block = device->media->block_size;
++	if ((block != 512 && block != 4096) || device->media->io_align > 8192) return 0;
++	status = device->read_blocks(device, device->media->media_id, 0, 4096, block_buffer);
++	if (EFI_ERROR(status) || memcmp(block_buffer, "MZIOSR01", 8) != 0) {
++		print("Meizu root: no MZIOSR01 system package; read status=%x\n", status);
++		return 0;
++	}
++	uint64_t bytes;
++	memcpy(&bytes, block_buffer + 8, sizeof(bytes));
++	uint64_t media_bytes = (device->media->last_block + 1) * block;
++	if (bytes == 0 || (bytes & 4095) || bytes > capacity || media_bytes < 4096 || bytes > media_bytes - 4096) {
++		print("Meizu root: package does not fit memory or partition\n");
++		return 0;
++	}
++	print("Meizu root: reading %d MB into %x\n", bytes >> 20, destination);
++	for (uint64_t done = 0; done < bytes;) {
++		uint64_t amount = bytes - done;
++		if (amount > 0x100000) amount = 0x100000;
++		status = device->read_blocks(device, device->media->media_id, (4096 + done) / block, amount, block_buffer);
++		if (EFI_ERROR(status)) {
++			print("Meizu root: read failed at %x status=%x\n", done, status);
++			return 0;
++		}
++		if (done == 0) {
++			uint32_t apfs_block;
++			uint64_t apfs_count;
++			memcpy(&apfs_block, block_buffer + 36, 4);
++			memcpy(&apfs_count, block_buffer + 40, 8);
++			if (memcmp(block_buffer + 32, "NXSB", 4) != 0 || apfs_block != 4096 || apfs_count != bytes / 4096) {
++				print("Meizu root: invalid APFS container header\n");
++				return 0;
++			}
++		}
++		memcpy((void *)(uintptr_t)(destination + done), block_buffer, amount);
++		done += amount;
++		if ((done & 0xfffffff) == 0 || done == bytes) print("Meizu root: %d / %d MB\n", done >> 20, bytes >> 20);
++	}
++	return bytes;
++}
++#endif
++
+ /*
+  * Load and run the kernel from the payload. Returns when the kernel comes
+  * back (panic, checkpoint, early exception); the combined log is staged and
+@@ -2905,6 +3330,28 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		return 0;
+ 	}
+ 
++#ifdef MEIZU21_SYSTEM_ROOT
++	if (pi.startup != NULL && win_size > RESIDENT_RD_OFFSET + RESIDENT_RD_RESERVE) {
++		uint64_t bytes = meizu_load_system_root(win_base + RESIDENT_RD_OFFSET,
++		    win_size - RESIDENT_RD_OFFSET - RESIDENT_RD_RESERVE);
++		if (bytes != 0) {
++			meizu_system_selected = 1;
++			pi.resident_rd = bytes;
++			pi.ramdisk = pi.startup;
++			pi.ramdisk_size = pi.startup_size;
++#define MEIZU_STRING0(x) #x
++#define MEIZU_STRING(x) MEIZU_STRING0(x)
++#ifndef MEIZU_BUILD_EPOCH
++#define MEIZU_BUILD_EPOCH 0
++#endif
++			pi.cmdline = "cpus=1 serial=1 ui_lite=1 epoch=" MEIZU_STRING(MEIZU_BUILD_EPOCH) " loader_return_after=900";
++			print("Meizu root: full Darwin system loaded; starting launchd/SpringBoard\n");
++		} else {
++			print("Meizu root: system volume unavailable; retaining minimal userspace for logs\n");
++		}
++	}
++#endif
++
+ 	uint64_t phys_base = win_base;
+ 	uint64_t slide = phys_base - KERNEL_VIRT_BASE; /* pa = va + slide */
+ 	uint64_t kern_lo = vm_lo + slide, kern_hi = (vm_hi + slide + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
+@@ -3428,8 +3875,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	dt_begin(&w, "gic");
+ 	dt_prop_str(&w, "device_type", "interrupt-controller");
+ 	dt_prop_str(&w, "compatible", "arm,gic-v3");
+-	uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, plat->gic_redist - plat->io_base, 0x100000 };
++	uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, plat->gic_redist - plat->io_base,
++	    plat->gic_redist_size ? plat->gic_redist_size : 0x100000 };
+ 	dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
++	if (plat->gic_redist_stride) dt_prop_u64(&w, "redistributor-stride", plat->gic_redist_stride);
+ 	dt_end(&w);
+ 	if (plat->uart != 0) {
+ 		dt_begin(&w, "uart0");
+@@ -3595,6 +4044,26 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		}
+ 	}
+ 	write_logs(klog, klog_len);
++#ifdef MEIZU21_BRINGUP
++	static const char reached[] = "Hello from user space on Darwin!";
++	int userspace_seen = 0;
++	if (klog != NULL) {
++		for (uint64_t i = 0; i + sizeof(reached) - 1 <= klog_len; i++) {
++			if (memcmp(klog + i, reached, sizeof(reached) - 1) == 0) {
++				userspace_seen = 1;
++				break;
++			}
++		}
++	}
++#ifdef MEIZU21_SYSTEM_ROOT
++	if (meizu_system_selected) {
++		print("\nMEIZU21 FULL SYSTEM SESSION RETURNED; see retained launchd/SpringBoard logs.\n");
++	} else
++#endif
++	{
++		print("\nMEIZU21 DARWIN USERSPACE: %s\n", userspace_seen ? "PASS (process 1 marker seen)" : "NOT CONFIRMED");
++	}
++#endif
+ 	return 1;
+ }
+ 
+@@ -4308,6 +4777,31 @@ print_banner(void)
+ 	print("\n");
+ }
+ 
++#ifdef MEIZU21_QR_LOG
++static void
++meizu_qr_loop(void)
++{
++	if (staged_len == 0) compose_logs(NULL, 0);
++	if (SCREEN.base == 0 || !mzlog_prepare(staged_data, staged_len)) {
++		print("QR log export unavailable; retained buffer or framebuffer missing\n");
++		return;
++	}
++	print("QR LOG EXPORT: %d codes, %d screens; up to 3 codes per screen.\n", (uint64_t)mzlog_pages(), (uint64_t)mzlog_screens());
++	print("Record once: 8 seconds per screen. EXPORT COMPLETE marks the end.\n");
++	BS->stall(5000000);
++	for (unsigned page = 0; page < mzlog_screens(); page++) {
++			if (!mzlog_render(page, (uint32_t *)(uintptr_t)SCREEN.base, SCREEN.width, SCREEN.height, SCREEN.stride / 4)) {
++				print("QR rendering failed\n");
++				return;
++			}
++			clean_dcache(SCREEN.base, SCREEN.base + (uint64_t)SCREEN.stride * SCREEN.height);
++			BS->stall(8000000);
++	}
++	mzlog_finished((uint32_t *)(uintptr_t)SCREEN.base, SCREEN.width, SCREEN.height, SCREEN.stride / 4);
++	clean_dcache(SCREEN.base, SCREEN.base + (uint64_t)SCREEN.stride * SCREEN.height);
++}
++#endif
++
+ efi_status EFIAPI
+ efi_main(efi_handle image, efi_system_table *st)
+ {
+@@ -4319,6 +4813,16 @@ efi_main(efi_handle image, efi_system_table *st)
+ 	IMAGE = image;
+ 
+ 	BS->set_watchdog_timer(0, 0, 0, NULL);
++#ifdef MEIZU21_BRINGUP
++	print("== MEIZU21 SM8650 XNU BRING-UP %s ==\n", MEIZU_TEST_LABEL);
++	if (!meizu_owned_range(PAYLOAD_BASE, PAYLOAD_MAX_SIZE)) {
++		print("Matching payload reservation is missing; no fixed memory read attempted.\n");
++		meizu_hold();
++	}
++#ifdef MEIZU21_QR_LOG
++	meizu_payload_owned = 1;
++#endif
++#endif
+ 	/* no payload in memory (nobody put one there): the volume this loader came from may have one, as a UEFI boot loader's does */
+ 	if (((const struct payload_header *)PAYLOAD_BASE)->magic != PAYLOAD_MAGIC) {
+ 		load_payload_from_volume();
+@@ -4343,16 +4847,33 @@ efi_main(efi_handle image, efi_system_table *st)
+ 		SCREEN.width = GOP->mode->info->width;
+ 		SCREEN.height = GOP->mode->info->height;
+ 		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
++#ifdef MEIZU21_BRINGUP
++		PLAT = &platform_meizu21;
++#else
+ 		if (SCREEN.base == 0xE1000000ULL) {
+ 			PLAT = &platform_redwood;
+ 		} else {
+ 			ramfb_phone_screen();
+ 		}
++#endif
+ 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
+ 	}
+ 	print("platform %s\n", PLAT->name);
+ 
++#ifdef MEIZU21_BRINGUP
++	if (SCREEN.base != 0xE3940000ULL || SCREEN.width != 1080 || SCREEN.height != 2340 || SCREEN.stride != 4320) {
++		print("Meizu framebuffer differs from measured hardware; refusing handoff\n");
++		meizu_hold();
++	}
++	PLAT = &platform_meizu21;
++	print("Meizu platform: GICD=%x GICR=%x MPIDR shift=%d PSCI=smc\n",
++	    PLAT->gic_dist, PLAT->gic_redist, (uint64_t)PLAT->core_shift);
++#endif
++
+ 	install_exception_hook();
++#if defined(MEIZU21_SYSTEM_ROOT) && defined(MEIZU21_BRINGUP)
++	meizu_start_stock_io();
++#endif
+ 	wdt_arm();
+ 
+ 	int have_payload = parse_payload(&pi, 0);
+@@ -4365,6 +4886,10 @@ efi_main(efi_handle image, efi_system_table *st)
+ 	if (have_payload) {
+ 		run_kernel(0, 0);
+ 	}
++#ifdef MEIZU21_BRINGUP
++	print("Meizu test finished: %s\n", last_result);
++	meizu_hold();
++#endif
+ 	reboot();
+ 	return 0;
+ }

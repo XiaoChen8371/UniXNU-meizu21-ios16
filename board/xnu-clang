@@ -1,0 +1,27 @@
+#!/bin/bash
+# clang wrapper for cross-building XNU on Linux:
+#  - forces an Apple Mach-O target (stock Linux clang defaults to ELF)
+#  - drops flags only Apple's clang understands
+#  - links with the cctools ld64
+HB="$(cd "$(dirname "$0")/../../sources/hakios-reference/xnu-deps/host/bin" && pwd)"
+case "$(basename "$0")" in *++) drv=clang++; extra=(-fno-use-cxa-atexit -fno-c++-static-destructors);; *) drv=clang; extra=(-fno-use-cxa-atexit -fno-c++-static-destructors);; esac
+args=()
+for a in "$@"; do
+  case "$a" in
+    -enable-trivial-auto-var-init-zero-knowing-it-will-be-removed-from-clang) ;;
+    -fapple-kext-vtable-verify|-Wno-vla-cxx-extension) ;;
+    -Werror|-Werror=*|-Weverything|-pedantic-errors) ;;
+    *) args+=("$a");;
+  esac
+done
+# Ath12kModule.c is a placeholder for the prebuilt Ath12kWifi object (build/ath12k-kobj/ath12k_all.o)
+for a in "$@"; do case "$a" in */Ath12kModule.c)
+  out=""; mf=""; prev=""
+  for b in "$@"; do [ "$prev" = "-o" ] && out="$b"; [ "$prev" = "-MF" ] && mf="$b"; prev="$b"; done
+  PRE="$(cd "$(dirname "$0")/../.." && pwd)/build/ath12k-kobj/ath12k_all.o"
+  [ -f "$PRE" ] || { echo "missing $PRE: run native/meizu21/build-ath12k-module.sh" >&2; exit 1; }
+  [ -n "$out" ] || out="$(basename "$a" .c).o"
+  cp "$PRE" "$out"; [ -n "$mf" ] && echo "$out: $a" > "$mf"; exit 0;;
+esac; done
+exec /usr/bin/$drv -include "$HB/../../hostinc/xnu_clang_compat.h" -target arm64-apple-macos13.3 --ld-path="$HB/ld64" \
+  -w "${extra[@]}" "${args[@]}"

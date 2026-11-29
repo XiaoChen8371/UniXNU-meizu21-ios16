@@ -1,0 +1,11 @@
+{
+  "volume": "HFSX",
+  "root_bytes": 8589934592,
+  "uuid": "6f030ba056ff7889",
+  "partition": "userdata",
+  "partition_bytes": 238804348928,
+  "gpt": "read only; CRC/name/size validated at runtime",
+  "first_lba": "discovered at runtime, not copied from Xiaomi",
+  "write_scope": "first 8 GiB of validated userdata; log and recovery write grants removed",
+  "phone_tested": false
+}

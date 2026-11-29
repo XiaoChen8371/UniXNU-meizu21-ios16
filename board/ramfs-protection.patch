@@ -1,0 +1,43 @@
+--- a/bsd/miscfs/ramfs/ramfs.c
++++ b/bsd/miscfs/ramfs/ramfs.c
+@@ -74,6 +74,7 @@
+ 	struct ramfs_mount *rn_mount;
+ 	uint64_t            rn_ino;
+ 	enum vtype          rn_type;
++	uint32_t            rn_protection_class;
+ 	uint32_t            rn_mode;            /* permission bits only */
+ 	uid_t               rn_uid;
+ 	gid_t               rn_gid;
+@@ -142,13 +143,15 @@
+ 	nanotime(&now);
+ 	node->rn_mount = rm;
+ 	node->rn_type = type;
++	node->rn_protection_class = 4;
+ 	node->rn_mode = type == VLNK ? 0755 : (type == VDIR ? 0755 : 0644);
+ 	node->rn_atime = node->rn_mtime = node->rn_ctime = node->rn_btime = now;
+ 	TAILQ_INIT(&node->rn_entries);
+ 	TAILQ_INIT(&node->rn_xattrs);
+ 
+ 	if (vap != NULL) {
+-		if (VATTR_IS_ACTIVE(vap, va_mode)) {
++		if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) { node->rn_protection_class=vap->va_dataprotect_class;VATTR_SET_SUPPORTED(vap,va_dataprotect_class); }
++	if (VATTR_IS_ACTIVE(vap, va_mode)) {
+ 			node->rn_mode = vap->va_mode & ALLPERMS;
+ 			VATTR_SET_SUPPORTED(vap, va_mode);
+ 		}
+@@ -958,6 +961,7 @@
+ 	size = node->rn_type == VDIR ? (uint64_t)(node->rn_nentries + 2) * 32 : node->rn_size;
+ 	alloc = node->rn_nalloc * PAGE_SIZE;
+ 
++	VATTR_RETURN(vap, va_dataprotect_class, node->rn_protection_class);
+ 	VATTR_RETURN(vap, va_rdev, 0);
+ 	VATTR_RETURN(vap, va_nlink, node->rn_nlink);
+ 	VATTR_RETURN(vap, va_total_size, size);
+@@ -1028,6 +1032,7 @@
+ 		resized = true;
+ 		VATTR_SET_SUPPORTED(vap, va_data_size);
+ 	}
++	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) { node->rn_protection_class=vap->va_dataprotect_class;VATTR_SET_SUPPORTED(vap,va_dataprotect_class); }
+ 	if (VATTR_IS_ACTIVE(vap, va_mode)) {
+ 		node->rn_mode = vap->va_mode & ALLPERMS;
+ 		VATTR_SET_SUPPORTED(vap, va_mode);

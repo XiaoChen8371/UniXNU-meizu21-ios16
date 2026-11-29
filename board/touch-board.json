@@ -1,0 +1,32 @@
+{
+  "board": "Meizu21 M2461",
+  "DT_compatible": "goodix,brl-d-m2461",
+  "spi_base": 11075584,
+  "spi_pins": {
+    "miso": 48,
+    "mosi": 49,
+    "clock": 50,
+    "cs": 51
+  },
+  "reset": 161,
+  "irq": 162,
+  "width": 1080,
+  "height": 2340,
+  "iovdd": {
+    "resource": "ldob12",
+    "millivolts": 1800
+  },
+  "avdd": {
+    "resource": "ldob9",
+    "millivolts": 2960
+  },
+  "kernel_boot_args": [
+    "meizu_goodix=1",
+    "houji_touch_probe=1"
+  ],
+  "notes": [
+    "UEFI native rail and clock handoff must succeed before physical driver qualification.",
+    "Native SPI/HID integration is implemented but not yet built as a complete Meizu kernel.",
+    "Reference native kernel HFSX root path still needs integration with the installed MZIOSR01/APFS root."
+  ]
+}

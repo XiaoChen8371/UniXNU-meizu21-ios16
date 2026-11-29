@@ -1,0 +1,26 @@
+# Assembled workspace and build outputs
+/work/
+/build/
+/out/
+/local.toml
+
+# Private inputs: never commit (see proprietary-files.txt)
+/inputs/
+*.ipsw
+*.img
+*.apfs
+*.dmg
+*.mbn
+*.wmfw
+*.tlv
+MeizuBtFw.h
+MeizuAmpFw.h
+MeizuHapticData.h
+MeizuZapAssets.h
+GpuZapAssets.h
+Meizu21CpFirmwareImages.h
+Meizu21GmuFirmwareImage.h
+
+__pycache__/
+*.pyc
+.DS_Store

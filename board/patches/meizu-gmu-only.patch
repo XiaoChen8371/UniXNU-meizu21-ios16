@@ -1,0 +1,115 @@
+--- a/iokit/Kernel/meizu21-ufs-root/meizu21_full_host_runtime.c
++++ b/iokit/Kernel/meizu21-ufs-root/meizu21_full_host_runtime.c
+@@ -15,7 +15,7 @@
+ #define FHR_MAGIC UINT64_C(0x4648523152554e31)
+ struct FhrState {
+  _Alignas(FHR_STORAGE_ALIGNMENT) uint64_t magic,inverse;uintptr_t self;
+- FhrOps ops;uint32_t busy,run_called,sealed,lost,stage,completed,code,possible;
++ FhrOps ops;FhrMeizuProfile meizu_profile;uint32_t meizu_gmu_only;uint32_t busy,run_called,sealed,lost,stage,completed,code,possible;
+  uint32_t cp_attempted,host_attempted,host_qualified,pre_cp,rx_calls,rx_count,rx_empty[2],rx_overflow;
+  struct FhgState *graph;uint64_t graph_hash;
+  struct hgf_io io;struct hgf_result stock;
+@@ -43,7 +43,7 @@
+ static int rt_prerequisite(void*c){struct FhrState*s=c;if(!rt_begin(s))return 0;int e=s->ops.prerequisite(s->ops.cookie);return rt_end(s,7,0,0,0,e,1)?e:0;}
+ static int rt_publish(void*c){struct FhrState*s=c;if(!rt_begin(s) || s->possible)return 1;int e=s->ops.publish_graph(s->ops.cookie);return rt_end(s,8,0,0,0,e,0)?e:1;}
+ static int rt_checkpoint(void*c,unsigned stage){struct FhrState*s=c;if(!rt_begin(s) || s->possible || stage<1 || stage>2)return 1;int e=s->ops.checkpoint(s->ops.cookie,stage);return rt_end(s,9,0,0,stage,e,0)?e:1;}
+-static int rt_keep_live(void*c){struct FhrState*s=c;return !s->code && s->pre_cp && s->cp_attempted && s->ops.retain_live && rt_begin(s) && s->ops.retain_live(s->ops.cookie)==1 && rt_begin(s)?1:0;}
++static int rt_keep_live(void*c){struct FhrState*s=c;return !s->code && (((s->meizu_gmu_only==1 && s->stock.fw_ready && s->stock.hfi_ready && s->stock.query_ack && !s->stock.query_status) || (s->meizu_gmu_only==2 && s->host_qualified) || (s->meizu_gmu_only==3 && s->pre_cp)) || (s->pre_cp && s->cp_attempted)) && s->ops.retain_live && rt_begin(s) && s->ops.retain_live(s->ops.cookie)==1 && rt_begin(s)?1:0;}
+ static int rt_stopped(void*c){struct FhrState*s=c;if(!rt_begin(s))return 1;int e=s->ops.stopped(s->ops.cookie);return rt_end(s,10,0,0,0,e,0)?e:1;}
+ static int rt_guard(void*c){struct FhrState*s=c;if(!rt_begin(s))return 1;int e=s->ops.stage_guard(s->ops.cookie,s->stage);return rt_end(s,11,0,0,s->stage,e,0)?e:1;}
+ static int rt_live(struct FhrState*s){return rt_begin(s) && s->stock.phase==10 && s->stock.fw_ready && s->stock.hfi_ready && s->stock.query_ack && s->stock.query_value==1 && !s->stock.query_status;}
+@@ -62,18 +62,29 @@
+  if(!rt_begin(s))return 1;int e=s->ops.publish_record(s->ops.cookie);if(!rt_end(s,12,0,0,count,e,0) || e)return 1;
+  s->gen7.record_crc=hcc_crc32((const uint8_t*)to,4096);return rt_guard(s);
+ }
++static unsigned rt_meizu_host(const struct hhb_io *io,struct hhb_result*r,const FhrMeizuProfile *p){
++ *r=(struct hhb_result){0};r->next_sequence=2;
++ const uint32_t core[]={0},query[]={125,0};
++ const struct {unsigned id,words,query,legacy;const uint32_t *payload;} steps[]={
++  {4,58,0,1,p->perf},{3,159,0,1,p->bandwidth},{14,1,0,1,core},{10,0,0,1,NULL},{12,2,1,0,query}};
++ for(unsigned i=0;i<5;i++){r->code=hhb_exchange(io,r,i,steps[i].id,steps[i].payload,steps[i].words,steps[i].query,steps[i].legacy);if(r->code)break;}
++ return r->code;
++}
+ static unsigned rt_bootstrap(void*c,struct hhb_result*r){struct FhrState*s=c;
+  if(r!=&s->stock.bootstrap || !rt_live(s)){s->code=FHR_BINDING;return HHB_IO;}
+- s->completed=FHR_STOCK;s->stage=FHR_HOST;s->host_attempted=1;
++ s->completed=FHR_STOCK;
++ if(s->meizu_gmu_only==1)return HHB_OK; /* Firmware/HFI query only; no foreign rail/bandwidth profile. */
++ s->stage=FHR_HOST;s->host_attempted=1;
+  if(rt_guard(s)){s->code=FHR_HOST_FAILED;return HHB_IO;}
+- const struct hhb_io hfi={s,rt_healthy,rt_send,rt_receive,rt_doorbell,rt_delay,NULL};unsigned code=hup_run(&hfi,r);
++ const struct hhb_io hfi={s,rt_healthy,rt_send,rt_receive,rt_doorbell,rt_delay,NULL};unsigned code=s->meizu_gmu_only>=2?rt_meizu_host(&hfi,r,&s->meizu_profile):hup_run(&hfi,r);
+  s->host_qualified=!code && r->completed==5 && !r->resource_count && !r->resource_acks && r->record[4].ack && r->record[4].value==1 && r->record[4].status_present && !r->record[4].status;
+  if(!s->host_qualified){s->code=FHR_HOST_FAILED;return code?code:HHB_REJECTED;}s->completed=FHR_HOST;
++ if(s->meizu_gmu_only==2)return HHB_OK;
+  s->stage=FHR_BANK0;if(rt_guard(s)){s->code=FHR_BANK0_FAILED;return HHB_IO;}
+  const struct hgp_io bank={s,rt_rd32,rt_rd64,rt_wr32,rt_wr64,rt_delay,rt_guard,NULL};
+  code=hsc_run_lpac(&bank,&s->graph->gpu_config,&s->graph->gpu_built,&s->bank);
+  if(code || !s->bank.enabled || !s->bank.attached || !s->bank.lpac || !s->bank.sid0_attached || !s->bank.lpac_attached){s->code=FHR_BANK0_FAILED;return HHB_IO;}s->completed=FHR_BANK0;
+- s->stage=FHR_GX;if(rt_guard(s)){s->code=FHR_GX_FAILED;return HHB_IO;}const struct hgx_io gx={hfi,rt_rd32,rt_wr32,rt_guard};code=hup_gx_run(&gx,&r->next_sequence,&s->gx);
++ s->stage=FHR_GX;if(rt_guard(s)){s->code=FHR_GX_FAILED;return HHB_IO;}const struct hgx_io gx={hfi,rt_rd32,rt_wr32,rt_guard};code=s->meizu_gmu_only>=2?hup_gx_run_at(&gx,&r->next_sequence,&s->gx,s->meizu_profile.boot_level,s->meizu_profile.boot_bandwidth):hup_gx_run(&gx,&r->next_sequence,&s->gx);
+  if(code || !s->gx.gx_ready || !s->gx.acked || !s->gx.clear_confirmed){s->code=FHR_GX_FAILED;return HHB_IO;}s->completed=FHR_GX;
+  s->stage=FHR_CODE;if(rt_guard(s)){s->code=FHR_CODE_FAILED;return HHB_IO;}const struct hcb_io bind={s,rt_rd32,rt_wr32,rt_guard};code=hcb_run(&bind,&s->bind);
+  if(code || s->bind.verified!=15){s->code=FHR_CODE_FAILED;return HHB_IO;}s->completed=FHR_CODE;
+@@ -84,6 +95,17 @@
+  return HHB_OK;
+ }
+ int fhr_init(void*p,size_t n,const FhrOps*ops,size_t bytes){int e=rt_envelope(p,n);if(e)return e;if(ops && (uintptr_t)ops%_Alignof(FhrOps))return FHR_ALIGNMENT;if(bytes!=sizeof(*ops) || !apart(p,n,ops,bytes) || ops->abi_version!=FHR_ABI_VERSION || ops->reserved || !ops->sha256 || !ops->prepare_claim || !ops->read32 || !ops->read64 || !ops->write32 || !ops->write64 || !ops->barrier || !ops->delay_us || !ops->prerequisite || !ops->publish_graph || !ops->checkpoint || !ops->stopped || !ops->stage_guard || !ops->publish_record)return FHR_ARGUMENT;struct FhrState*s=p;const unsigned char*b=p;unsigned nz=0;for(size_t i=0;i<n;i++)nz|=b[i];if(nz){if(!rt_identity(s))return FHR_UNINITIALIZED;return s->busy?FHR_BUSY:FHR_ALREADY_RUN;}const FhrOps copy=*ops;memset(p,0,n);s->magic=FHR_MAGIC;s->inverse=~FHR_MAGIC;s->self=(uintptr_t)s;s->ops=copy;return FHR_OK;}
++int fhr_meizu_gmu_only(void*p,size_t n){
++ const struct FhrState*read;int e=rt_get(p,n,&read);if(e)return e;
++ if(read->busy || read->run_called)return FHR_ALREADY_RUN;
++ ((struct FhrState*)p)->meizu_gmu_only=1;return FHR_OK;
++}
++int fhr_meizu_profile(void*p,size_t n,const FhrMeizuProfile*profile,size_t bytes){
++ const struct FhrState*read;int e=rt_get(p,n,&read);if(e)return e;
++ if(read->busy || read->run_called || read->meizu_gmu_only)return FHR_ALREADY_RUN;
++ if(bytes!=sizeof(*profile) || !apart(p,n,profile,bytes) || profile->perf[0]<2 || profile->perf[0]>16 || profile->perf[1]!=3 || !profile->boot_level || profile->boot_level>=profile->perf[0] || !profile->bandwidth[0] || profile->bandwidth[0]>16 || profile->boot_bandwidth>=profile->bandwidth[0] || profile->stop_after_host>1)return FHR_ARGUMENT;
++ struct FhrState*s=p;s->meizu_profile=*profile;s->meizu_gmu_only=profile->stop_after_host?2:3;return FHR_OK;
++}
+ int fhr_run(void*p,size_t n,FhgStorage*memory,size_t bytes,uint64_t zero,uint32_t*out){const struct FhrState*read;int e=rt_get(p,n,&read);if(e)return e;if(read->busy)return FHR_BUSY;if(read->run_called)return FHR_ALREADY_RUN;if((memory && (uintptr_t)memory%FHG_STORAGE_ALIGNMENT) || (out && (uintptr_t)out%_Alignof(uint32_t)))return FHR_ALIGNMENT;
+  if(bytes!=FHG_STORAGE_BYTES || !zero || (zero&4095) || zero>=(UINT64_C(1)<<36) || !apart(p,n,memory,bytes) || !apart(p,n,out,sizeof(*out)) || !apart(memory,bytes,out,sizeof(*out)))return FHR_ARGUMENT;
+  const struct FhgState*gread;int fe=get(memory,bytes,&gread);if(fe || !gread->ready || gread->phase!=FHG_PREPARED || gread->allocated!=FHG_ALL || gread->validated!=FHG_ALL || gread->published!=FHG_ALL || gread->uncertain || gread->hfm.count!=11 || gread->hfm.allocated!=HFM_ALL || gread->hfm.retained!=HFM_ALL || gread->hfm.released || gread->hfm.code)return FHR_GRAPH_NOT_READY;
+--- a/iokit/Kernel/meizu21-ufs-root/meizu21_full_host_runtime.h
++++ b/iokit/Kernel/meizu21-ufs-root/meizu21_full_host_runtime.h
+@@ -82,6 +82,13 @@
+ #endif
+ size_t fhr_actual_state_size(void);
+ int fhr_init(void *,size_t,const FhrOps *,size_t);
++/* Meizu pre-run mode: retained GMU firmware + HFI property query only.
++ * No factory OPP/BW payload, GPU context, GX, CP, ZAP or rendering. */
++int fhr_meizu_gmu_only(void *,size_t);
++typedef struct FhrMeizuProfile {
++ uint32_t perf[58],bandwidth[159],boot_level,boot_bandwidth,stop_after_host;
++} FhrMeizuProfile;
++int fhr_meizu_profile(void *,size_t,const FhrMeizuProfile *,size_t);
+ /* Both stable-address storages, assets and all BOs must survive until reset.
+  * No old HHI/HSN object is accepted/restarted. The exact ready FHG hfm_result
+  * is used directly and FHG.busy is permanently sealed before first device op.
+--- a/iokit/Kernel/meizu21-ufs-root/GpuDesktopPerfProfile.h
++++ b/iokit/Kernel/meizu21-ufs-root/GpuDesktopPerfProfile.h
+@@ -33,7 +33,7 @@
+  }
+  return r->code;
+ }
+-static inline unsigned hup_gx_run(const struct hgx_io *io,unsigned *sequence,struct hgx_result*r) {
++static inline unsigned hup_gx_run_at(const struct hgx_io *io,unsigned *sequence,struct hgx_result*r,uint32_t boot_level,uint32_t boot_bandwidth) {
+  if(!r)return HGX_ARGUMENT;*r=(struct hgx_result){.retained=1};
+  if(!io || !sequence || !*sequence || *sequence>=4095 || !io->read || !io->write || !io->qualified ||
+   !io->hfi.healthy || !io->hfi.send || !io->hfi.receive || !io->hfi.doorbell || !io->hfi.delay)return r->code=HGX_ARGUMENT;
+@@ -43,7 +43,7 @@
+  HGX_REQUIRE(hgx_read(io,r,0x3d7e648,&r->irq_before),HGX_IO);r->valid|=2;
+  HGX_REQUIRE(hgx_read(io,r,0x3d7e658,&r->host_before),HGX_IO);r->valid|=4;
+  HGX_REQUIRE(!(r->irq_before&HGX_ACK) && !(r->host_before&(HGX_SET|HGX_ACK)),HGX_GUARD);
+- r->phase=2;r->vote.next_sequence=*sequence;const uint32_t payload[]={1,HCO_BOOT_LEVEL,meizu21GpuOpps[HCO_BOOT_LEVEL-1].bw_index};
++ r->phase=2;r->vote.next_sequence=*sequence;const uint32_t payload[]={1,boot_level,boot_bandwidth};
+  unsigned vote=hhb_exchange(&io->hfi,&r->vote,0,30,payload,3,0,1);r->vote.code=vote;*sequence=r->vote.next_sequence;
+  HGX_REQUIRE(!vote,HGX_HFI);
+  uint32_t value;HGX_REQUIRE(hgx_read(io,r,0x3d7e648,&value) && !(value&HGX_ACK),HGX_GUARD);
+@@ -72,4 +72,7 @@
+  r->phase=6;return HGX_OK;
+ #undef HGX_REQUIRE
+ }
++static inline unsigned hup_gx_run(const struct hgx_io *io,unsigned *sequence,struct hgx_result*r){
++ return hup_gx_run_at(io,sequence,r,HCO_BOOT_LEVEL,meizu21GpuOpps[HCO_BOOT_LEVEL-1].bw_index);
++}
+ #endif

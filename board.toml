@@ -1,0 +1,24 @@
+# Meizu 21 / meizu21. Darwin 22 / iOS 16.5 native port (format 1 layout: pinned upstream + patch + overlay).
+# The build is driven by scripts/assemble.sh and scripts/build-release.sh, not by ./unixnu; see docs/building.md.
+[board]
+name = "meizu21"
+soc = "SM8650"
+os_profile = "ios-16.5-20F66"
+description = "Meizu 21 (M2461 panel), 12 GB, Flyme 12.6.0.0A firmware"
+kit = "meizu21"
+
+# Pass your own IPSW; it is never downloaded or distributed by this repository.
+[ipsw]
+product = "iPhone10,3"
+version = "16.5"
+build = "20F66"
+device_class = "d22ap"
+
+[userdata]
+# System volume at the start of userdata (MZIOSR01 header + APFS), Data volume (HFSX, 64 GiB) at +8 GiB.
+system_offset = 0x0
+data_offset = 0x200000000
+data_bytes = 0x1000000000
+
+[bootimg.image]
+partition_bytes = 0x6000000   # boot image fills the 96 MiB partition, with its AVB footer
