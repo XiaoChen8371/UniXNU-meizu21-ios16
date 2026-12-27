@@ -1,6 +1,6 @@
 # 功能状态
 
-基准版本：**D447**（2026-11-27，发布版构建）。“真机验证”指在魅族 21（12 GB，Flyme 12.6.0.0A 固件，b 槽）上由串口日志或使用者确认；“主机验证”指在构建机上运行的测试；其余为只有源码实现。
+基准版本：**D447 + Stage 4–12af（基于 [Yish1/UniXNU-meizu21](https://github.com/Yish1/UniXNU-meizu21) `311391e` 扩展）**。“真机验证”指在魅族 21（12 GB，Flyme 12.6.0.0A 固件，b 槽）上由串口日志或使用者确认；“主机验证”指在构建机上运行的测试；其余为只有源码实现。详情另见 [docs/stage12-features.md](stage12-features.md)。
 
 路径中的 `kernel/`、`board/` 是本仓库目录；组装后的工作区里它们分别位于 `native/xnu-meizu21/`、`native/meizu21/`。
 
@@ -63,13 +63,15 @@
 | 触摸 | ✅ 真机 | Goodix Berlin-D，GPIO 模拟 SPI（`board/components/MeizuGoodixTouch/`，内核 `MeizuGoodixDriver.inc`），IOHID 事件 `kernel/overlay/iokit/Kernel/arm/hid/SweetHID.cpp`。空闲只读 1 字节状态（D289）。 |
 | 锁屏后触摸失效 | ✅ 已修 | D438：熄屏过滤只丢弃熄屏后才开始的触摸。 |
 | 按键 | ✅ 真机 | PMIC/TLMM 电源键与音量键（D171 修复观察者通道争用）。 |
+| 硬件 mBack 压感按键 | ✅ 真机 | `kernel/overlay/iokit/Kernel/meizu21-ufs-root/MeizuMBack.inc`（CS_PRESS M68，GPIO72/73 I2C `0x72` + IRQ GPIO66）映射为 iOS 物理 Home 键并联动 mEngine 震动反馈（Stage 12q）。 |
+| Aicy 灵动光环 | ✅ 真机 | `kernel/overlay/iokit/Kernel/meizu21-ufs-root/MeizuAicyRing.inc`（AW20072，GPIO78/79 I2C `0x3a`）：Flyme 充电光效、120 Hz 低音+全频单色柔和音乐律动、专辑封面主色同步与 mBack 闪光（Stage 12q–12x）。 |
 
 ## 网络与无线
 
 | 项目 | 状态 | 实现与说明 |
 | --- | --- | --- |
 | Wi-Fi（WCN7850） | ✅ 真机 | UniXNU Ath12kWifi 驱动作为内核模块（D192 起），用户态 wpa_supplicant 2.12 认证（D198），en0 + DHCP（D199）+ DNS。5 GHz 在 11d=CN 后保留（D401）。 |
-| Wi-Fi 保存 | ⚠️ | 网络配置、手动 DNS 已保存（D432）；`known-networks.plist` 一直没写出来，重启后可能要重新输密码。 |
+| Wi-Fi 保存与重连 | ✅ 真机 | Stage 12t 新增 root-only `kern.meizu_wifi` 桥接、`gAutoJoinGuard` 与 `MeizuIpaInstaller.m` `0600` 持久化，重启后自动重连已验证 Wi-Fi；系统原生的 `known-networks.plist` 仍未直接写入。 |
 | 蓝牙（WCN7850） | ✅ 部分 | GENI UART 3 Mbps（D284），Skywalk UART 通道（D271），系统 bluetoothd 与 BlueTool 运行，A2DP 耳机播放（D283）。厂商命令返回合成成功，多广播、LE 扫描过滤等依赖它们的功能不真实。 |
 | 基带 / 通话 / 短信 | ❌ | 未适配。 |
 | AirDrop | ❌ | 系统没有 AWDL，需要在 Wi-Fi 驱动里从零实现。 |
@@ -98,7 +100,8 @@
 | --- | --- | --- |
 | SpringBoard | ✅ | D447 修复开机偶发崩溃（8 次开机 0 次）。 |
 | 中文显示 | ✅ | 根镜像带完整 PingFang 与 Emoji（d34）。 |
-| 壁纸 | ✅ 部分 | 壁纸库有内容；“当前墙纸”预览不显示；PosterBoard 开机偶发 SIGBUS 一次后自动恢复。 |
+| 壁纸 | ⚠️ 推进中 | `v27–v31` 已修复设置壁纸闪退、补齐 `SweetSurface` limits 与 Turnip heap/aliasable；`v32` 新增 `PBUIImageEncoder` 返回类型修复与 `420f/420v -> 32BGRA` 转换（已完成主机编译校验，待真机实测照片壁纸是否脱离纯黑）。 |
+| 侧载 IPA 与局域网传文件 | ✅ 真机 | `board/components/MeizuIpaInstaller.m`（`:8088`）：DER 重签、持久化 `RegistrationType=System`（消除侧载黑边，Stage 12p）、Files.app 互传与 `Photos.framework` 导入相册（Stage 12y–12z）。 |
 | Safari | ✅ 部分 | 能上网；部分 WebGL 扩展不可用；`com.apple.Safari.History` 偶发 SIGABRT。 |
 | 天气 / App Store / 播客 | ❌ | 卡在苹果设备认证（推断为 FairPlay/Mescal 签名），本项目不绕过。 |
 | 首次打开应用 | ❌ | splashboardd 不生成启动图，首次打开先黑屏。 |

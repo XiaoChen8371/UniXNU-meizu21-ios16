@@ -2,9 +2,9 @@
 
 本仓库是混合许可证的源码集合。本说明不替代、也不重新授权任何文件原有的条款；文件头的版权声明和 SPDX 标识优先。
 
-## 本项目新增的文件
+## 本项目新增与派生文件
 
-`board/`、`scripts/`、`tools/`、`docs/` 及根目录下由本项目编写、没有其他版权声明的文件，按 [LICENSE](LICENSE)（BSD-2-Clause-Patent，与 UniXNU 一致）授权。
+本仓库直接基于 **[Yish1/UniXNU-meizu21](https://github.com/Yish1/UniXNU-meizu21)**（D447，`311391e`）。`board/`、`scripts/`、`tools/`、`docs/`、新增驱动（`MeizuAicyRing.inc`、`MeizuMBack.inc`、`MeizuAmpCalibration.h`）及根目录下由本项目编写、没有其他版权声明的文件，按 [LICENSE](LICENSE)（BSD-2-Clause-Patent，与 UniXNU / Yish1 上游一致）授权。
 
 ## 第三方代码
 

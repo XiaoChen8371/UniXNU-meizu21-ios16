@@ -38,8 +38,15 @@
 | D439–D441 | 11-27 | 发布版：静默日志、开机字符画、刷机包脚本 |
 | D442–D445 | 11-27 | 待机功耗：放慢轮询、面板睡眠、GPU IFPC |
 | D446 | 11-27 | 开机字符画缩小 |
-| **D447** | 11-27 | SpringBoard 兼容库线程推迟到初始化之后；**当前发布版** |
-| D448–D449 | 11-27 | 壁纸 SIGBUS 诊断与防护（未发布，已撤回） |
+| **D447** | 2026-11-27 | SpringBoard 兼容库线程推迟到初始化之后（上游 [Yish1/UniXNU-meizu21](https://github.com/Yish1/UniXNU-meizu21) 基线 `311391e`） |
+| D448–D449 | 2026-11-27 | 壁纸 SIGBUS 诊断与防护（未发布，已撤回） |
+| **Stage 4** | 2026-12-08 | 图形双系统 UEFI 菜单（`MeizuDualBootMenu`）+ 一次性 LUN 0 GPT 拆分器（`MeizuGptSplitter`）+ 静默启动进度条 |
+| **Stage 12i–12p (v5–v16)** | 2026-12-08～12 | `meizu-ipa-installer` Web 侧载、DER 临时签名、用户 App `@rpath` 放行、持久化 `RegistrationType=System` 修复侧载 App 上下黑边（`v16` 稳定回退基线） |
+| **Stage 12q–12s (v17–v19)** | 2026-12-21～23 | 硬件 mBack（CS_PRESS M68 → Home 键 + mEngine 震动）与 Aicy 灵动光环（AW20072，Flyme 15:10:8 校准充电 + 单色音乐律动） |
+| **Stage 12t (v20)** | 2026-12-24 | Wi-Fi 自动保存与开机自动重连（root-only `kern.meizu_wifi` + `gAutoJoinGuard` + `0600` 持久化） |
+| **Stage 12u–12x (v21–v24)** | 2026-12-24～25 | 灵动光环 120 Hz 低通低音 + 全频能量柔和单色律动调优、专辑封面主色调实时同步 |
+| **Stage 12y–12z (v25–v26)** | 2026-12-25 | 电脑 ↔ 手机局域网文件传输（Files.app `MeizuTransfer`）与 `Photos.framework` 直接导入相册 |
+| **Stage 12aa–12af (v27–v32)** | 2026-12-25～27 | `SweetSurface` selector 13 补齐、`libMeizuMetalFix.dylib`（Metal 协议、Turnip heap/aliasable、ATX→PNG、MZPB v2、`420f/420v→32BGRA`）与 CLI 刷机工具收尾（`v32` 主机离线校验，待真机实测） |
 
 ## 路线上的几次转向
 

@@ -1,39 +1,44 @@
-# UniXNU · meizu21
+# UniXNU · meizu21 (iOS 16.5 Extended)
 
-Native iOS 16.5 (20F66) on the **Meizu 21** (Snapdragon 8 Gen 3 / SM8650, Adreno 750), with a self-built XNU 8796.141.3 (Darwin 22), part of the [UniXNU](https://github.com/UniXNU/UniXNU) ecosystem. The main documentation is in Chinese ([README.md](README.md)); the device record [porting.toml](porting.toml) is in English.
+Native iOS 16.5 (20F66) port and hardware extensions for the **Meizu 21** (Snapdragon 8 Gen 3 / SM8650, Adreno 750) running self-built XNU 8796.141.3 (Darwin 22).
 
-> Development project, not a daily driver. Flashing erases userdata. This repository contains no iOS image, SDK, vendor firmware or partition backup, and does not bypass any Apple account or device authentication.
+> **Upstream attribution:** This repository is built directly on top of **[Yish1/UniXNU-meizu21](https://github.com/Yish1/UniXNU-meizu21)** (D447 release, commit `311391e`) and the [UniXNU](https://github.com/UniXNU/UniXNU) ecosystem, preserving upstream git history and license notices. Main documentation is in Chinese ([README.md](README.md)); the device record [porting.toml](porting.toml) is in English.
 
-## Status (D447)
+> Development project, not a daily driver. A full install erases the target data partition (`userdata` or dual-boot `unixnu`); boot-only updates keep user data. This repository contains **no** Apple iOS images, SDKs, prebuilt 96 MiB `boot.img`, vendor firmware, or partition backups, and does not bypass Apple account or device authentication.
 
-Working on the device: boot to lock screen and home screen, persistent Data volume, eight CPUs with EPSS DVFS, 11152 MiB RAM for iOS, native 1080×2340 display with direct flip and panel sleep, Goodix touch, keys, Wi-Fi (scan, WPA2, DHCP, DNS), Bluetooth (bluetoothd, A2DP headsets), GPU-accelerated rendering (Metal through metal2vulkan and Turnip), photo editing, widgets, haptics, speaker output, battery level.
+## Additions Over [Yish1/UniXNU-meizu21](https://github.com/Yish1/UniXNU-meizu21) (D447)
 
-Partial or missing: speaker quality is poor; Wi-Fi password may be asked again after reboot; first launch of an app shows black until it draws; PosterBoard occasionally crashes once at boot; Weather / App Store need Apple device authentication (out of scope); camera, modem, GNSS, sensors, microphone, fingerprint and AirDrop are not supported; no CPU power collapse (warm in standby).
+- **UEFI Dual-Boot Menu & GPT Splitter** (`board/components/MeizuDualBootMenu.c`, `MeizuGptSplitter.c`, `board/tools/plan-dualboot-gpt.py`): graphical iOS 16.5 / Flyme 12.6 boot menu with safe LUN0/LUN4 A/B switching, 1 MiB-aligned `userdata` + `unixnu` splitter, and silent boot progress bar (`osfmk/console/video_console.c`). *(Device verified)*
+- **Hardware mBack Pressure Key** (`kernel/overlay/iokit/Kernel/meizu21-ufs-root/MeizuMBack.inc`): CS_PRESS M68 sensor mapped to iOS physical Home (`sweet_hid_key(3)`) with mEngine haptic feedback, `kern.meizu_mback` sysctl, and `mback` serial command. *(Device verified)*
+- **Aicy RGB Ring** (`kernel/overlay/iokit/Kernel/meizu21-ufs-root/MeizuAicyRing.inc`): AW20072 16-LED ring with calibrated Flyme 15:10:8 charging effect, 120 Hz bass+RMS monochrome music rhythm, real-time Now Playing album artwork color sync, and mBack flash (`kern.meizu_ring` / `ring`). *(Device verified)*
+- **Wi-Fi Auto-Save & Boot Auto-Reconnect** (`MeizuAth12k.inc`, `MeizuAth12kA80211.inc`, root-only `kern.meizu_wifi` sysctl, `MeizuIpaInstaller.m`): persists verified `NW_RES_OK` networks (`0600`) and reconnects automatically after reboot while guarding against unsolicited `wifid` disconnects. *(Device verified)*
+- **IPA Sideloading & LAN Web Control Panel (`:8088`)** (`board/components/MeizuIpaInstaller.m`): DER ad-hoc signing, persistent `ApplicationType=System` (fixes sideloaded app letterboxing), Aicy Ring / mBack / Wi-Fi UI, PC↔Phone Wi-Fi file transfer (`MeizuTransfer` in Files.app) + `Photos.framework` import, and privacy-filtered `/api/diag/oslog`. *(Device verified)*
+- **Metal & Wallpaper Pipeline Fixes (`v27–v32`)** (`SweetSurface.cpp` selector 13 limits, `board/graphics/MeizuMetalFix.m`, `board/graphics/build-metal-fix.py`): `<MTL*>` protocol conformances, Turnip heap/aliasable wiring, PaperBoardUI ATX→PNG fallback, MZPB v2 colorimetry, and `420f/420v -> 32BGRA` IOSurface conversion (`v27–v31` tested on device; `v32` compiled and offline-verified, pending device flash).
+- **Command-Line Flashing & Rollback Tools** (`tools/flash-meizu21.py` & `tools/windows/flash-meizu21.ps1`): `verify`, `info`, `boot`, `full`, and `rollback` subcommands with 96 MiB + `ANDROID!` + `AVBf` + SHA-256 checks, `--dry-run`, and `--stock` XNUP rejection guard. *(Host verified)*
 
-## Layout
-
-| Path | Content |
-| --- | --- |
-| `kernel/` | XNU: patch and overlay on apple-oss-distributions/xnu `1b191cb5` |
-| `bootloader/` | DarwinBoot: patch and overlay on UniXNU/DarwinBoot `85332b31` |
-| `graphics/` | Patches on UniXNU/metal2vulkan `87a869f7` and Mesa `85fda3b3` |
-| `board/` | Board code: kernel components, process 1, compat library, Metal and audio plug-ins, build scripts |
-| `external/` | Local changes to third-party checkouts used by the build |
-| `scripts/` | `assemble.sh` (workspace), `build-release.sh` (release boot image) |
-| `tools/windows/` | Flash and restore scripts |
-| `sources.lock.json`, `proprietary-files.txt` | Upstream pins; private inputs with hashes |
+## CLI Flashing Quick Start
 
 ```bash
-scripts/assemble.sh work
-cd work && python3 native/meizu21/tools/make-private-inputs.py && bash build/build-release.sh
+# Cross-platform Python 3 CLI (Linux / macOS / Windows)
+python3 tools/flash-meizu21.py verify ./boot.img --deep
+python3 tools/flash-meizu21.py info
+python3 tools/flash-meizu21.py boot ./boot.img --slot b --set-active --dry-run
+python3 tools/flash-meizu21.py boot ./boot.img --slot b --set-active
+python3 tools/flash-meizu21.py rollback ./stock/boot.img --stock --slot b
 ```
 
-See [docs/building.md](docs/building.md) and [docs/flashing.md](docs/flashing.md).
+```powershell
+# Native Windows PowerShell CLI (no Python required)
+.\tools\windows\flash-meizu21.ps1 -Action verify -Image .\boot.img
+.\tools\windows\flash-meizu21.ps1 -Action boot -Image .\boot.img -Slot b -SetActive -DryRun
+.\tools\windows\flash-meizu21.ps1 -Action boot -Image .\boot.img -Slot b -SetActive
+.\tools\windows\flash-meizu21.ps1 -Action rollback -Image .\stock\boot.img -Stock -Slot b
+```
 
-## Credits
+See [docs/stage12-features.md](docs/stage12-features.md), [docs/building.md](docs/building.md), and [docs/flashing.md](docs/flashing.md).
 
-UniXNU and its components (DarwinBoot, AdrenoMetal, metal2vulkan, Ath12kWifi, Adreno740, AdrenoFirmware); [UniXNU-houji](https://github.com/lonzzi/UniXNU-houji) (Xiaomi 14, SM8650), the base of the kernel assembly; [unixnu-meizu21](https://github.com/XiaoChen8371/unixnu-meizu21), an earlier Meizu 21 port; [hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel); uefi-sheng and UniXNU-sm8650-common; Mesa; Apple XNU; Linux ath12k, hci_qca and Cirrus amplifier drivers as hardware references.
+## Credits & License
 
-## License
+Directly based on **[Yish1/UniXNU-meizu21](https://github.com/Yish1/UniXNU-meizu21)** (D447) and the [UniXNU](https://github.com/UniXNU/UniXNU) ecosystem (DarwinBoot, AdrenoMetal, metal2vulkan, Ath12kWifi, Adreno740, AdrenoFirmware), plus [UniXNU-houji](https://github.com/lonzzi/UniXNU-houji), [unixnu-meizu21](https://github.com/XiaoChen8371/unixnu-meizu21), [hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel), uefi-sheng, Mesa, and Apple XNU.
 
-Mixed; see [COPYING.md](COPYING.md). Files written for this project are BSD-2-Clause-Patent ([LICENSE](LICENSE)).
+Mixed licenses; see [COPYING.md](COPYING.md) and [LICENSE](LICENSE) (BSD-2-Clause-Patent for files added by this project).

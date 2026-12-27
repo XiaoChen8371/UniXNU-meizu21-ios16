@@ -20,15 +20,61 @@
 
 userdata 至少要 90 GB。
 
-## 用脚本刷（Windows）
+## 用命令行工具刷机（推荐）
 
-`tools/windows/Flash.ps1` 是发布包里用的脚本，它期望同目录下有 `boot.img`、`system.img`、`data.img` 和 `platform-tools\fastboot.exe`，并校验三个镜像的 SHA-256（脚本开头的 `$Files` 表；自己构建的镜像要先改这里）。
+本仓库提供两套**纯命令行**刷机与回滚工具（均支持离线校验、`--dry-run` 演练、只读设备探测、仅更新 `boot` 保留数据、完整首刷以及安全回滚）：
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\Flash.ps1
+- **跨平台 Python 3 CLI**：`tools/flash-meizu21.py`（Windows / Linux / macOS 通用，零第三方依赖）
+- **Windows 原生 PowerShell CLI**：`tools/windows/flash-meizu21.ps1`（无需安装 Python，自动查找 `platform-tools\fastboot.exe` 或 `PATH`）
+
+### 常用命令（Python CLI）
+
+```bash
+# 1. 离线校验 96 MiB boot 镜像（自动核对同目录 .sha256，--deep 解析 XNUP 载荷列表）
+python3 tools/flash-meizu21.py verify ./boot.img --deep
+
+# 2. 只读查看 fastboot 设备信息（序列号、product、解锁状态、当前槽、userdata / unixnu 大小）
+python3 tools/flash-meizu21.py info
+
+# 3. 仅更新 boot_b（不触碰 userdata / unixnu，保留全部系统与数据；建议先加 --dry-run）
+python3 tools/flash-meizu21.py boot ./boot.img --slot b --set-active --dry-run
+python3 tools/flash-meizu21.py boot ./boot.img --slot b --set-active
+
+# 4. 首次完整刷机（会清空目标分区！双系统用户可传 --target-partition unixnu）
+python3 tools/flash-meizu21.py full --boot ./boot.img --system ./system.img --data ./data.img --slot b
+
+# 5. 安全回滚：刷回已验证的旧版 iOS boot（如 v16）或原厂 Flyme boot
+python3 tools/flash-meizu21.py rollback ./D447-Stage4-DualBootUI-Stage12p-v16-boot.img --slot b
+python3 tools/flash-meizu21.py rollback ./stock/boot.img --stock --slot b
 ```
 
-流程：找到唯一的 fastboot 设备（安卓开着 USB 调试时会先自动重启到 fastboot）→ 读当前槽和 userdata 大小 → 提示确认已备份原厂 boot、输入大写 `YES` → `erase userdata` → 写 `system.img`、`data.img` → 写 `boot_<当前槽>` → 重启。
+### 常用命令（Windows PowerShell CLI）
+
+```powershell
+# 离线校验
+.\tools\windows\flash-meizu21.ps1 -Action verify -Image .\boot.img
+
+# 只读探测设备
+.\tools\windows\flash-meizu21.ps1 -Action info
+
+# 仅更新 boot_b（保留数据）
+.\tools\windows\flash-meizu21.ps1 -Action boot -Image .\boot.img -Slot b -SetActive -DryRun
+.\tools\windows\flash-meizu21.ps1 -Action boot -Image .\boot.img -Slot b -SetActive
+
+# 首次完整刷机
+.\tools\windows\flash-meizu21.ps1 -Action full -Image .\boot.img -SystemImage .\system.img -DataImage .\data.img -Slot b
+
+# 安全回滚到原厂 Flyme boot（-Stock 自动拦截含 XNUP 的 iOS 镜像，防止误刷）
+.\tools\windows\flash-meizu21.ps1 -Action rollback -Image .\stock\boot.img -Stock -Slot b
+```
+
+### 安全保护机制
+
+1. **镜像强校验**：iOS `boot.img` 必须精确为 `96 MiB`（`100,663,296` 字节）、头为 `ANDROID!`、末尾偏移 `0x5ffffc0` 含 `AVBf` AVB footer；若存在同名 `.sha256` 或传入 `--sha256`，不匹配直接中止。
+2. **设备强校验**：刷写前必须检查 `product == pineapple`、`unlocked == yes`、单设备连接以及 `partition-size:boot_<slot> == 0x6000000`；写入 `boot_a` 时明确警告（仅 `boot_b` 经过验证）。
+3. **防误刷回滚**：`rollback --stock` / `-Stock` 会解压检查是否包含 `XNUP` 载荷，直接拒绝把 iOS 镜像误当原厂 `boot.img` 刷入。
+
+> 上游原有的交互式全量脚本 `tools/windows/Flash.ps1` 与 `tools/windows/还原boot.ps1` 亦保留作兼容参考。
 
 ## 手动刷
 
@@ -84,6 +130,9 @@ Windows 可以用任意串口工具打开对应 COM 口；端口刚出现时打�
 | `swipe up\|down\|left\|right\|home`、`tap x y`、`open settings\|safari` | 模拟操作 |
 | `bench secs label` | 短时帧率测试（会发热，每次开机至多一次） |
 | `tune what N`、`zc ...` | GPU、显示、音频调试开关 |
+| `ring [cmd]` | Aicy 灵动光环状态与模式控制（`off/auto/solid/breath/rainbow/music/charge` 等） |
+| `mback [cmd]` | 硬件 mBack 压感按键状态与参数控制 |
+| `wifiauto [status\|scan\|leave]` | Wi-Fi 自动重连桥接状态与扫描（串口侧禁止导出凭据） |
 | `reboot` / `fastboot` | 重启 / 重启到 fastboot（之前会 sync 并刷 UFS） |
 
 注意：不要发会让手机出声的调试命令。
