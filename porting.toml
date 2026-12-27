@@ -14,7 +14,7 @@ paths = ["board.toml", "sources.lock.json", "scripts/assemble.sh", "kernel/patch
 inputs = ["Apple XNU 1b191cb5 (xnu-8796.141.3), UniXNU DarwinBoot 85332b31, UniXNU metal2vulkan 87a869f7, Mesa 85fda3b3, plus the third-party checkouts pinned in sources.lock.json."]
 configuration = ["Format 1 layout: each upstream component is a pinned revision, one patch (kernel/patches/meizu21.patch etc.) and an overlay directory of added files.", "scripts/assemble.sh fetches each pin, applies the patch and overlay and places the result at the workspace path the build scripts expect (native/<component>, sources/<name>)."]
 procedure = ["scripts/assemble.sh work", "Compare work/native/* with a reference tree with diff -rq to confirm the reconstruction."]
-findings = ["The build scripts expect one workspace root; machine paths are kept as @MEIZU21_ROOT@ and @IOS_ROOT_APFS@ placeholders in the repository and substituted at assembly time.", "On 2026-11-28 the assembled sources matched the development tree file by file, except for the removed vendor firmware headers, scripts of earlier versions and the substituted paths."]
+findings = ["The build scripts expect one workspace root; machine paths are kept as @MEIZU21_ROOT@ and @IOS_ROOT_APFS@ placeholders in the repository and substituted at assembly time.", "On 2026-11-28 the assembled sources matched the development tree file by file, except for the removed vendor firmware headers, scripts of earlier versions and the substituted paths.", "Extended on top of Yish1/UniXNU-meizu21 (311391e): kernel/patches/meizu21.patch adds the silent boot progress bar in video_console.c and external/Ath12kWifi.patch uses git sparse-checkout set --no-cone (both dry-run verified against pinned upstreams)."]
 completion = ["assemble.sh resolves every pin from the network and applies every patch without fuzz; the reconstructed tree equals the development tree."]
 limits = ["The build is not driven by ./unixnu; no defconfig or patches/xnu/series exists yet.", "Mesa is fetched from the chromium mirror of freedesktop.org, which occasionally drops the TLS connection; assemble.sh retries."]
 next_action = ["Split kernel/patches/meizu21.patch into an ordered series by subsystem and express the board as a format 2 device repository."]
@@ -76,11 +76,11 @@ evidence = [
 id = "storage"
 status = "implemented"
 components = []
-paths = ["kernel/overlay/iokit/Kernel/meizu21-ufs-root/Meizu21Ufs*", "kernel/overlay/iokit/Kernel/meizu21-ufs-root/Meizu21Firmware*", "kernel/overlay/bsd/sweet_hfs/**", "kernel/overlay/bsd/miscfs/apfs/**", "board/components/MeizuApfsInit.c", "board/components/MeizuSystemImages.h", "board/apply-storage.py", "board/apply-system-root-images.py"]
+paths = ["kernel/overlay/iokit/Kernel/meizu21-ufs-root/Meizu21Ufs*", "kernel/overlay/iokit/Kernel/meizu21-ufs-root/Meizu21Firmware*", "kernel/overlay/bsd/sweet_hfs/**", "kernel/overlay/bsd/miscfs/apfs/**", "kernel/overlay/bsd/kern/sweet_amfi.c", "board/components/MeizuApfsInit.c", "board/components/MeizuSystemImages.h", "board/apply-storage.py", "board/apply-system-root-images.py"]
 inputs = ["UFS host and GPT of the phone; userdata of at least 90 GB."]
 configuration = ["System volume at userdata+0: 4096-byte MZIOSR01 header (length, SHA-256) and APFS.", "Data volume at userdata+8 GiB: 64 GiB HFSX mounted on /private/var with mask 0755."]
 procedure = ["fastboot flash userdata system.img; fastboot flash userdata data.img (sparse, the second starts with an 8 GiB skip)."]
-findings = ["An empty System/Library/Caches directory in the root volume makes dyld give up the shared cache (launchd cannot find libSystem); process 1 creates the cryptex aliases there instead.", "Mounting the Data volume with mask 0 left its root mode 000 and crashed system services; mask 0755 fixed it (D382).", "Any root volume whose header length is within 256 MiB-60 GiB and 4096-aligned is accepted, so a new root image needs no new kernel (D378)."]
+findings = ["An empty System/Library/Caches directory in the root volume makes dyld give up the shared cache (launchd cannot find libSystem); process 1 creates the cryptex aliases there instead.", "Mounting the Data volume with mask 0 left its root mode 000 and crashed system services; mask 0755 fixed it (D382).", "Any root volume whose header length is within 256 MiB-60 GiB and 4096-aligned is accepted, so a new root image needs no new kernel (D378).", "Meizu21UfsRead.cpp starts the mBack and Aicy Ring drivers at boot, and sweet_amfi.c permits @rpath loading for user-installed apps under MeizuApps and exposes kern.meizu_ring, kern.meizu_mback and root-only kern.meizu_wifi sysctls."]
 completion = ["Data written in one boot is present after reboot (seed kept from an earlier boot, D383)."]
 limits = ["The scripts that produced the d34 root volume are not fully contained in this repository."]
 next_action = ["Add a reproducible root-volume build from the IPSW."]
@@ -92,7 +92,7 @@ evidence = [
 id = "display"
 status = "implemented"
 components = []
-paths = ["kernel/overlay/iokit/Kernel/arm/SweetFramebuffer*", "kernel/overlay/iokit/Kernel/arm/MeizuDisplay*","kernel/overlay/osfmk/console/**", "board/components/MeizuDisplay*", "board/components/MeizuBacklight*"]
+paths = ["kernel/overlay/iokit/Kernel/arm/SweetFramebuffer*", "kernel/overlay/iokit/Kernel/arm/MeizuDisplay*","kernel/overlay/osfmk/console/**", "board/components/MeizuDisplay*", "board/components/MeizuBacklight*", "board/components/MeizuDesktopCompat.c"]
 inputs = ["DPU, DSI, DSC, M2461 OLED panel (1080x2340, 120 Hz), backlight."]
 configuration = ["Scan-out pitch 4320 everywhere (firmware, framebuffer, console).", "Direct flip (zero copy) from 60 s after boot; panel sleep 30 s after screen off (DCS 0x28/0x10, wake 0x11/0x29)."]
 procedure = ["Boot; serial 'screen off|on', 'panelsleep N'; read the panel power mode (0x9f on, 0x08 asleep)."]
@@ -144,7 +144,7 @@ evidence = [
 id = "network"
 status = "implemented"
 components = ["Ath12kWifi"]
-paths = ["external/Ath12kWifi.patch", "board/build-ath12k-module.sh", "board/build-ath12k-objects.py", "board/build-supplicant-ios16.py", "kernel/overlay/iokit/Kernel/arm/MeizuAth12k*", "kernel/overlay/iokit/Kernel/arm/MeizuBt*", "kernel/overlay/bsd/skywalk/**"]
+paths = ["external/Ath12kWifi.patch", "board/build-ath12k-module.sh", "board/build-ath12k-objects.py", "board/build-supplicant-ios16.py", "kernel/overlay/iokit/Kernel/arm/MeizuAth12k*", "kernel/overlay/iokit/Kernel/arm/MeizuWifi.inc", "kernel/overlay/iokit/Kernel/arm/MeizuBt*", "kernel/overlay/bsd/skywalk/**"]
 inputs = ["WCN7850 over PCIe (Wi-Fi) and GENI UART (Bluetooth); linux-firmware WCN7850 files."]
 configuration = ["Ath12kWifi linked into the kernel as one module; wpa_supplicant 2.12 for iOS 16.5 started by process 1.", "Bluetooth UART at 3 Mbps; Skywalk kpipe UART nexus for bluetoothd."]
 procedure = ["Join from Settings or serial 'join \"ssid\" password' (never echoed or logged)."]
@@ -182,7 +182,7 @@ paths = ["kernel/overlay/iokit/Kernel/meizu21-ufs-root/battery/**", "board/compo
 inputs = ["ADSP battmgr, AOP/RPMh, TSENS."]
 configuration = ["Screen off: slower polling, panel sleep, GPU IFPC; 10-minute power ring (serial 'power')."]
 procedure = ["Screen off for 600 s, then serial 'power'."]
-findings = ["Screen off for 600 s on USB power: GPU off 100%, 0.04 busy cores, about 1.4 k timer interrupts/s, junction 44 C (D445)."]
+findings = ["Screen off for 600 s on USB power: GPU off 100%, 0.04 busy cores, about 1.4 k timer interrupts/s, junction 44 C (D445).", "Meizu21FirmwareReadPolicy.h adds a read-only single-sector guard for factory speaker calibration reads, and Meizu21Gpr.inc exports live 120 Hz bass+RMS audio energy for the Aicy Ring."]
 completion = ["Battery level and voltage are trusted; standby without heat."]
 limits = ["No charging policy, current or battery temperature protection; behaviour when powered off with USB attached is unresolved; no CPU power collapse."]
 next_action = ["Measure drain off USB and implement CPU idle power collapse."]
@@ -194,7 +194,7 @@ evidence = [
 id = "packaging"
 status = "implemented"
 components = []
-paths = ["scripts/build-release.sh", "board/package-gpu.py", "board/prepare-native-payload.py", "board/prepare-apfs-bootstrap.py", "board/components/MeizuDualBootMenu.c", "board/components/MeizuGptSplitter.c", "board/components/MeizuIpaInstaller.m", "board/tools/**", "tools/**"]
+paths = ["scripts/build-release.sh", "board/package-gpu.py", "board/prepare-native-payload.py", "board/prepare-apfs-bootstrap.py", "board/components/MeizuDualBootMenu.c", "board/components/MeizuGptSplitter.c", "board/components/MeizuIpaInstaller.m", "board/components/meizu*", "board/jobs/**", "board/tools/**", "tools/**"]
 inputs = ["XNU 8796.141.3 kernel, iOS 16.5 20F66 user space, private inputs listed in proprietary-files.txt."]
 configuration = ["MEIZU21_RELEASE=1: serial log off by default, quiet daemons, boot arguments under the 600-character limit.", "CLI flashing tools (tools/flash-meizu21.py and tools/windows/flash-meizu21.ps1) enforce 96 MiB + ANDROID! + AVBf + SHA-256 and product/unlocked checks."]
 procedure = ["python3 native/meizu21/tools/make-private-inputs.py", "bash build/build-release.sh", "python3 tools/flash-meizu21.py verify boot.img --deep", "python3 tools/flash-meizu21.py boot boot.img --slot b --set-active"]
@@ -205,7 +205,7 @@ next_action = ["Run the full build in a fresh environment and record the result.
 evidence = [
   { kind = "source", reference = "docs/building.md", result = "Build steps and verified parts." },
   { kind = "source", reference = "tools/flash-meizu21.py", result = "Cross-platform CLI flashing, verification and rollback utility." },
-  { kind = "host", command = "python3 -m unittest discover -s tools/tests -v", reference = "tools/tests/test_flash_meizu21.py", result = "8/8 offline unit tests pass; PowerShell CLI AST and verify/dry-run checks pass." },
+  { kind = "host", command = "python3 -m unittest discover -s tools/tests -v", revision = "67d62ab42fe02e20587eca94363fa85b36de4b0a", reference = "tools/tests/test_flash_meizu21.py", result = "8/8 offline unit tests pass; PowerShell CLI AST and verify/dry-run checks pass." },
 ]
 
 [[area]]
@@ -216,7 +216,7 @@ paths = ["kernel/overlay/iokit/Kernel/meizu21-ufs-root/Meizu21Usb*", "board/comp
 inputs = ["USB device controller and PHY (USB 2.0), native CDC-ACM."]
 configuration = ["Serial port from about 22 s after power on; release builds start silent ('log true' replays from the oldest data)."]
 procedure = ["cat /dev/ttyACM0; send 'log true'."]
-findings = ["The port used to enumerate 100-150 s after boot and early lines were lost; starting it after touch registration (D379) captures root mount and early crashes.", "Crash lines carry signal, pc, image, offset and shared-cache slide for symbolization."]
+findings = ["The port used to enumerate 100-150 s after boot and early lines were lost; starting it after touch registration (D379) captures root mount and early crashes.", "Crash lines carry signal, pc, image, offset and shared-cache slide for symbolization.", "Meizu21Usb.inc adds ring, mback and read-only/non-export wifiauto serial diagnostic commands."]
 completion = ["Serial log and commands available on every boot."]
 limits = ["Logs before USB enumeration are kept only in the kernel buffer."]
 next_action = ["Keep the log short and pattern-terminated during captures."]
