@@ -205,7 +205,7 @@ next_action = ["Run the full build in a fresh environment and record the result.
 evidence = [
   { kind = "source", reference = "docs/building.md", result = "Build steps and verified parts." },
   { kind = "source", reference = "tools/flash-meizu21.py", result = "Cross-platform CLI flashing, verification and rollback utility." },
-  { kind = "host", reference = "tools/tests/test_flash_meizu21.py", result = "8/8 offline unit tests pass; PowerShell CLI AST and verify/dry-run checks pass." },
+  { kind = "host", command = "python3 -m unittest discover -s tools/tests -v", reference = "tools/tests/test_flash_meizu21.py", result = "8/8 offline unit tests pass; PowerShell CLI AST and verify/dry-run checks pass." },
 ]
 
 [[area]]
