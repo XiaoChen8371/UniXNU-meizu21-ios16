@@ -237,7 +237,7 @@ def pick_image_path(label: str, candidates: list[Path], required: bool = True) -
 def step_risk_warning(demo: bool) -> bool:
     section("步骤 1/6", "刷前须知与风险警告")
     box_warn([
-        c("⚠ 请务必仔细阅读以下全部风险后再继续：", "1;31"),
+        c("⚠ 即将开始安装魅族 21 iOS 16.5 双系统，请先确认以下风险：", "1;31"),
         "1. 机型限制：仅在 魅族 21 (SM8650 / pineapple)、12 GB 内存、",
         "   Flyme 12.6.0.0A、已解锁 Bootloader、b 槽 上实测通过。",
         "2. 数据清空风险：首次双系统分盘（缩短 userdata 新建 unixnu）或全量刷入",
@@ -249,9 +249,9 @@ def step_risk_warning(demo: bool) -> bool:
         "5. 本仓库不含任何苹果 IPSW、SDK 或厂商固件；请使用合法取得的本地镜像。",
     ], "33")
     if demo:
-        print(c("  [演示模式] 实际刷机时此处必须手动输入大写 YES 才能继续。", "35"))
-    ans = ask("我已备份重要数据与原厂 boot.img，并知悉全部风险（输入大写 YES 继续，其他取消）", "YES" if demo else "")
-    if ans != "YES":
+        print(c("  [演示模式] 实际刷机时此处确认输入 Y 即正式开始安装。", "35"))
+    ans = ask("确定要开始安装吗？输入 Y 开始安装（其他键取消）", "Y" if demo else "")
+    if ans.lower() != "y":
         print(c("\n已取消，未对设备进行任何修改。", "33"))
         return False
     return True
@@ -613,17 +613,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             "魅族 21 (SM8650) · iOS 16.5 双系统命令行引导刷机向导",
             f"基于 Yish1/UniXNU-meizu21 (D447) + Stage 4–12af   |   {mode_tag}",
         )
-        print("  请选择要执行的操作：\n")
-        print(f"    {c('[1]', '1;32')} 全新安装双系统向导  （风险提示 → 进 Fastboot → 自定义苹果/安卓各分多少G → 刷机 → 安卓切换模块）")
-        print(f"    {c('[2]', '1;36')} 仅更新 iOS boot_b    （已有双系统，升级新内核/补丁，保留安卓与 iOS 全部数据）")
-        print(f"    {c('[3]', '1;35')} 生成/推送「安卓端双系统切换模块」（打包 Magisk/KSU/SukiSU zip + 可一键 adb push 到手机）")
-        print(f"    {c('[4]', '1;33')} 安全回滚             （退回旧版稳定 iOS 如 v16，或恢复原厂 Flyme boot.img）")
-        print(f"    {c('[5]', '1;34')} 离线校验镜像 / 设备状态检查（只读，不写入任何数据）")
-        print(f"    {c('[0]', '90')} 退出")
+        print("  安装流程一览：")
+        print("    1) 阅读风险提示并确认   2) 引导进入 Fastboot   3) 设置苹果 / 安卓各分多少 G")
+        print("    4) 校验并刷入系统镜像   5) 在安卓端刷入双系统返回切换模块\n")
+        print(f"    {c('>>> 直接按 [回车键] 开始安装双系统 <<<', '1;32')}\n")
+        print(c("  其他进阶功能：输入 2=仅更新boot_b | 3=打包安卓切换模块 | 4=安全回滚 | 5=校验/体检 | 0=退出", "90"))
 
-        choice = ask("请输入选项编号", "1" if args.demo else "")
+        choice = ask("按回车开始安装（或输入进阶选项编号）", "")
         try:
-            if choice == "1":
+            if choice in ("", "1"):
                 flow_full_install(dry_run=args.dry_run or args.demo, demo=args.demo)
             elif choice == "2":
                 flow_update_boot(dry_run=args.dry_run or args.demo, demo=args.demo)
@@ -643,11 +641,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                         img = pick_image_path("boot.img", cands["boot"], required=True)
                         if img:
                             flash.main(["verify", str(img), "--deep"])
-            elif choice == "0" or choice == "":
+            elif choice in ("0", "q", "Q"):
                 print("\n已退出向导。")
                 return 0
             else:
-                print(c("  无效选项，请输入 0–5。", "31"))
+                print(c("  无效选项，请直接回车开始安装，或输入 2/3/4/5/0。", "31"))
         except flash.FlashError as e:
             print(c(f"\n[FAIL] {e}", "31"))
         except KeyboardInterrupt:

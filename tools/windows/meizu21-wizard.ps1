@@ -149,8 +149,8 @@ function Invoke-FullDualBootWizard {
     Write-Host '  [!] 2. 首次双系统分盘或全量刷入会清空手机原有数据，请提前备份照片、聊天记录与文件！' -ForegroundColor Red
     Write-Host '  [!] 3. Fastboot 无法回读 boot，刷机前务必从官方同版本固件提取并备份原厂 boot.img！' -ForegroundColor Red
     Write-Host '  [!] 4. 本系统为开发阶段项目（无基带通话/相机/指纹/App Store），不可作为日常主力机。' -ForegroundColor Yellow
-    $ack = Ask-Input '确认已知悉全部风险并已做好备份，请输入大写 YES 继续' $(if ($Demo) { 'YES' } else { '' })
-    if ($ack -cne 'YES') { Write-Host '已取消，未做任何修改。' -ForegroundColor Yellow; return }
+    $ack = Ask-Input '确定要开始安装吗？输入 Y 开始安装（其他键取消）' $(if ($Demo) { 'Y' } else { '' })
+    if ($ack.ToLower() -ne 'y') { Write-Host '已取消，未做任何修改。' -ForegroundColor Yellow; return }
 
     Write-Step '步骤 2/6' '引导手机进入 Fastboot 模式'
     Write-Host '  方式 A（按键）：手机彻底关机 -> 按住【音量下 + 电源键】直到出现 FASTBOOT 界面 -> 插线连电脑。'
@@ -210,14 +210,16 @@ function Invoke-FullDualBootWizard {
 $modeStr = if ($Demo) { '演示模式（不连手机/不写入）' } elseif ($DryRun) { '演练模式（不写入）' } else { '标准交互模式' }
 while ($true) {
     Write-Banner '魅族 21 (SM8650) · iOS 16.5 双系统交互式刷机向导 (PowerShell)' "基于 Yish1/UniXNU-meizu21 (D447) + Stage 4-12af  |  $modeStr"
-    Write-Host '  [1] 全新安装双系统向导  （风险提示 -> 进 Fastboot -> 设苹果/安卓容量 -> 刷入 -> 安卓切换模块）' -ForegroundColor Green
-    Write-Host '  [2] 仅更新 iOS boot_b   （保数据升级启动镜像）' -ForegroundColor Cyan
-    Write-Host '  [3] 生成/推送「安卓端双系统切换模块」zip' -ForegroundColor Magenta
-    Write-Host '  [4] 安全回滚（旧版 iOS 或原厂 Flyme boot.img）' -ForegroundColor Yellow
-    Write-Host '  [5] 离线校验镜像 / 查看 Fastboot 设备状态' -ForegroundColor Blue
-    Write-Host '  [0] 退出'
-    $ch = Ask-Input '请输入选项编号' $(if ($Demo) { '1' } else { '' })
+    Write-Host '  安装流程一览：'
+    Write-Host '    1) 阅读风险提示并确认   2) 引导进入 Fastboot   3) 设置苹果 / 安卓各分多少 G'
+    Write-Host '    4) 校验并刷入系统镜像   5) 在安卓端刷入双系统返回切换模块'
+    Write-Host ''
+    Write-Host '    >>> 直接按 [回车键] 开始安装双系统 <<<' -ForegroundColor Green
+    Write-Host ''
+    Write-Host '  其他进阶功能：输入 2=仅更新boot_b | 3=打包安卓切换模块 | 4=安全回滚 | 5=校验/体检 | 0=退出' -ForegroundColor DarkGray
+    $ch = Ask-Input '按回车开始安装（或输入进阶选项编号）' ''
     switch ($ch) {
+        ''  { Invoke-FullDualBootWizard }
         '1' { Invoke-FullDualBootWizard }
         '2' {
             if ($Demo) { Write-Host '  [演示模式] 仅刷写 boot_b，保留数据。' -ForegroundColor Magenta }
@@ -246,8 +248,9 @@ while ($true) {
             else { $img = (Ask-Input '输入或拖入 boot.img 路径').Trim('"'); & $FlashPs1 -Action verify -Image $img }
         }
         '0' { exit 0 }
-        ''  { exit 0 }
-        default { Write-Host '无效选项，请输入 0-5。' -ForegroundColor Red }
+        'q' { exit 0 }
+        'Q' { exit 0 }
+        default { Write-Host '无效选项，请直接回车开始安装，或输入 2/3/4/5/0。' -ForegroundColor Red }
     }
     if ($Demo) { exit 0 }
     $null = Read-Host "`n按回车键返回主菜单..."

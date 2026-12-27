@@ -70,8 +70,8 @@ class TestMeizu21Wizard(unittest.TestCase):
                     self.assertNotIn(b"\r\n", data, f"CRLF found in {n} inside Android module zip")
 
     def test_demo_walkthrough_full_6_steps(self):
-        # Choices: [1] Full DualBoot -> YES -> [2] 512GB -> [1] DualBoot -> 128 GiB -> Y -> [3] manual/demo
-        inputs = "1\nYES\n2\n1\n128\nY\n3\n"
+        # Choices: [Enter] Start -> Y confirm -> [2] 512GB -> [1] DualBoot -> 128 GiB -> Y -> [3] demo
+        inputs = "\nY\n2\n1\n128\nY\n3\n"
         r = subprocess.run(
             [sys.executable, str(WIZARD_PATH), "--demo"],
             input=inputs,
@@ -82,6 +82,8 @@ class TestMeizu21Wizard(unittest.TestCase):
         )
         out = r.stdout
         for needle in (
+            "直接按 [回车键] 开始安装双系统",
+            "确定要开始安装吗",
             "步骤 1/6",
             "步骤 2/6",
             "步骤 3/6",
@@ -94,6 +96,19 @@ class TestMeizu21Wizard(unittest.TestCase):
             "IBootControl",
         ):
             self.assertIn(needle, out, f"Missing expected wizard text: {needle}")
+
+    def test_demo_cancel_when_not_y(self):
+        # Pressing Enter then N should cancel cleanly without entering Step 2
+        r = subprocess.run(
+            [sys.executable, str(WIZARD_PATH), "--demo"],
+            input="\nN\n",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        self.assertIn("已取消", r.stdout)
+        self.assertNotIn("步骤 2/6", r.stdout)
 
 
 if __name__ == "__main__":
