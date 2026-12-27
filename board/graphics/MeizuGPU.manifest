@@ -1,0 +1,7 @@
+100644	0	0	NativeAdrenoMetal.clients
+40755	0	0	NativeAdrenoMetal.bundle
+100644	0	0	NativeAdrenoMetal.publish
+100644	0	0	NativeAdrenoMetal.bundle/Info.plist
+100755	0	0	NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib
+100755	0	0	NativeAdrenoMetal.bundle/NativeAdrenoMetal
+100755	0	0	NativeAdrenoMetal.bundle/libMeizuMetalFix.dylib

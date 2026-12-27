@@ -18,6 +18,9 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sys/stat.h>
+#include <dirent.h>
+#include <errno.h>
 static void event(int n){sysctlbyname("kern.meizu_ui_event",NULL,NULL,&n,sizeof(n));}
 /* stderr of launchd jobs does not reach the phone's serial log; the kernel message buffer does. */
 static void say(const char *fmt,...){
@@ -33,6 +36,563 @@ static void say_cf(const char *tag,CFTypeRef o){
 }
 extern const void *_dyld_get_shared_cache_range(size_t *);
 static uintptr_t slide;
+#define MEIZU_COMPAT_PREFS "/private/var/mobile/Library/Preferences/com.meizu.compat.plist"
+static double g_meizu_vol_y_ratio = 0.39;
+static long g_meizu_di_subtype = 2556;
+static double g_meizu_di_y_offset = -5.0;
+static time_t g_meizu_prefs_sec = -1;
+static long g_meizu_prefs_nsec = -1;
+
+typedef struct { double top, leading, bottom, trailing; } MeizuDirInsets;
+typedef struct { double w, h; } MeizuCGSize;
+typedef struct { double x, y, w, h; } MeizuCGRect;
+
+static double g_di_base_top = 11.333333333333334;
+static double g_di_pill_w = 96.0;
+static double g_di_pill_h = 35.0;
+
+static void meizu_prefs_refresh(void) {
+ struct stat st;
+ if (stat(MEIZU_COMPAT_PREFS, &st) != 0) {
+  if (g_meizu_prefs_sec != -2) {
+   g_meizu_prefs_sec = -2;
+   g_meizu_vol_y_ratio = 0.39;
+   g_meizu_di_subtype = 2556;
+   g_meizu_di_y_offset = -5.0;
+  }
+  return;
+ }
+ if (st.st_mtimespec.tv_sec == g_meizu_prefs_sec && st.st_mtimespec.tv_nsec == g_meizu_prefs_nsec) return;
+ g_meizu_prefs_sec = st.st_mtimespec.tv_sec;
+ g_meizu_prefs_nsec = st.st_mtimespec.tv_nsec;
+ FILE *f = fopen(MEIZU_COMPAT_PREFS, "rb");
+ if (!f) return;
+ uint8_t buf[8192];
+ size_t n = fread(buf, 1, sizeof(buf), f);
+ fclose(f);
+ if (!n) return;
+ CFDataRef data = CFDataCreate(kCFAllocatorDefault, buf, (CFIndex)n);
+ if (!data) return;
+ CFPropertyListRef pl = CFPropertyListCreateWithData(kCFAllocatorDefault, data, kCFPropertyListImmutable, NULL, NULL);
+ CFRelease(data);
+ if (!pl || CFGetTypeID(pl) != CFDictionaryGetTypeID()) { if (pl) CFRelease(pl); return; }
+ CFDictionaryRef dict = (CFDictionaryRef)pl;
+ CFTypeRef v = CFDictionaryGetValue(dict, CFSTR("VolumeHudYRatio"));
+ if (v && CFGetTypeID(v) == CFNumberGetTypeID()) {
+  double r = 0.39;
+  if (CFNumberGetValue((CFNumberRef)v, kCFNumberDoubleType, &r) && __builtin_isfinite(r)) {
+   if (r < 0.20) r = 0.20;
+   if (r > 0.72) r = 0.72;
+   g_meizu_vol_y_ratio = r;
+  }
+ }
+ CFTypeRef d = CFDictionaryGetValue(dict, CFSTR("DynamicIslandSubtype"));
+ if (d && CFGetTypeID(d) == CFNumberGetTypeID()) {
+  long s = 2556;
+  if (CFNumberGetValue((CFNumberRef)d, kCFNumberLongType, &s)) g_meizu_di_subtype = s;
+ }
+ CFTypeRef y = CFDictionaryGetValue(dict, CFSTR("DynamicIslandYOffsetV2"));
+ if (y && CFGetTypeID(y) == CFNumberGetTypeID()) {
+  double dy = -5.0;
+  if (CFNumberGetValue((CFNumberRef)y, kCFNumberDoubleType, &dy) && __builtin_isfinite(dy)) {
+   if (dy < -10.0) dy = -10.0;
+   if (dy > 4.0) dy = 4.0;
+   g_meizu_di_y_offset = dy;
+  }
+ } else {
+  g_meizu_di_y_offset = -5.0;
+ }
+ CFRelease(pl);
+}
+
+static double meizu_volume_y_ratio(void) { meizu_prefs_refresh(); return g_meizu_vol_y_ratio; }
+static long meizu_dynamic_island_subtype(void) { meizu_prefs_refresh(); return g_meizu_di_subtype; }
+static double meizu_di_y_offset(void) { meizu_prefs_refresh(); return g_meizu_di_y_offset; }
+
+static MeizuCGRect meizu_di_pill_rect(double disp_w) {
+ double top = g_di_base_top + meizu_di_y_offset();
+ if (top < 2.0) top = 2.0;
+ if (top > 20.0) top = 20.0;
+ double w = g_di_pill_w;
+ double h = g_di_pill_h;
+ double x = (disp_w - w) * 0.5;
+ if (x < 0.0) x = 0.0;
+ return (MeizuCGRect){ x, top, w, h };
+}
+
+static long meizu_bs_home_button_type(id self, SEL sel) {
+ (void)self; (void)sel;
+ return 2;
+}
+
+static void install_home_button_fix(const char *proc_name) {
+ Class cls = objc_getClass("BSPlatform");
+ if (!cls) return;
+ Method m = class_getInstanceMethod(cls, sel_registerName("homeButtonType"));
+ if (!m) return;
+ const uintptr_t imp = (uintptr_t)method_getImplementation(m);
+ const char *enc = method_getTypeEncoding(m);
+ if (imp == 0x18dd3ddccULL + slide && enc && (enc[0] == 'q' || enc[0] == 'Q' || enc[0] == 'l' || enc[0] == 'i')) {
+  method_setImplementation(m, (IMP)meizu_bs_home_button_type);
+  if (proc_name && !strcmp(proc_name, "SpringBoard")) {
+   say("MEIZU DI: hooked -[BSPlatform homeButtonType] -> 2 (enc=%s)", enc);
+  }
+ } else if (proc_name && !strcmp(proc_name, "SpringBoard")) {
+  say("MEIZU DI: BSPlatform homeButtonType ABI mismatch imp=%lx enc=%s",
+      (unsigned long)(imp - slide), enc ? enc : "?");
+ }
+}
+
+static void install_artwork_subtype_override(const char *proc_name) {
+ const long want = meizu_dynamic_island_subtype() > 0 ? meizu_dynamic_island_subtype() : 2436;
+ void *sym = dlsym(RTLD_DEFAULT, "SBFEffectiveArtworkSubtype");
+ if (sym && (uintptr_t)sym == 0x18e5f03fcULL + slide) {
+  long long prev = ((long long (*)(void))sym)();
+  volatile int64_t *once = (volatile int64_t *)(0x1dd169dd8ULL + slide);
+  volatile int64_t *val = (volatile int64_t *)(0x1dd169dd0ULL + slide);
+  if (*val == prev && (prev == 2436 || prev == 2556)) {
+   long long old_once = (long long)*once;
+   *val = (int64_t)want;
+   __sync_synchronize();
+   *once = -1LL;
+   __sync_synchronize();
+   long long now = ((long long (*)(void))sym)();
+   if (proc_name && !strcmp(proc_name, "SpringBoard")) {
+    say("MEIZU DI: SBFEffectiveArtworkSubtype %lld -> %lld (old_once=%lld)", prev, now, old_once);
+   }
+  } else if (proc_name && !strcmp(proc_name, "SpringBoard")) {
+   say("MEIZU DI: SBFEffectiveArtworkSubtype cache mismatch once=%lld val=%lld prev=%lld",
+       (long long)*once, (long long)*val, prev);
+  }
+ }
+ Class uis = objc_getClass("UIScreen");
+ Method rb = uis ? class_getInstanceMethod(uis, sel_registerName("_referenceBounds")) : NULL;
+ if (rb && (uintptr_t)method_getImplementation(rb) == 0x188e778a4ULL + slide) {
+  volatile int64_t *uik_val = (volatile int64_t *)(0x1e1f30070ULL + slide);
+  volatile int64_t *uik_once = (volatile int64_t *)(0x1e1f30068ULL + slide);
+  *uik_val = (int64_t)want;
+  __sync_synchronize();
+  *uik_once = -1LL;
+  if (proc_name && !strcmp(proc_name, "SpringBoard")) {
+   say("MEIZU DI: UIKitCore artworkSubtype -> %ld", want);
+  }
+ }
+}
+
+/* ---------- SBUISystemApertureLayoutMetrics + MagiciansCurtain hooks ---------- */
+
+static MeizuDirInsets (*aperture_min_insets_original)(id, SEL);
+static MeizuCGSize (*aperture_sensor_size_original)(id, SEL);
+static unsigned g_aperture_metrics_hooked;
+static unsigned g_aperture_metrics_logged;
+static unsigned g_aperture_size_logged;
+
+static MeizuDirInsets meizu_aperture_min_edge_insets(id self, SEL sel) {
+ MeizuDirInsets orig = aperture_min_insets_original(self, sel);
+ if (__builtin_isfinite(orig.top) && orig.top > 4.0 && orig.top < 30.0) {
+  g_di_base_top = orig.top;
+ }
+ const double dy = meizu_di_y_offset();
+ double t = orig.top + dy;
+ if (t < 2.0) t = 2.0;
+ if (t > 20.0) t = 20.0;
+ orig.top = t;
+ if (!g_aperture_metrics_logged) {
+  g_aperture_metrics_logged = 1;
+  say("MEIZU DI: layoutMetrics top %.2f -> %.2f (dy=%.1f) pill=%.1fx%.1f",
+      g_di_base_top, orig.top, dy, g_di_pill_w, g_di_pill_h);
+ }
+ return orig;
+}
+
+static MeizuCGSize meizu_aperture_sensor_size(id self, SEL sel) {
+ MeizuCGSize orig = aperture_sensor_size_original(self, sel);
+ MeizuCGSize out = { g_di_pill_w, g_di_pill_h };
+ if (!g_aperture_size_logged) {
+  g_aperture_size_logged = 1;
+  say("MEIZU DI: sensorRegionSize %.1fx%.1f -> %.1fx%.1f",
+      orig.w, orig.h, out.w, out.h);
+ }
+ return out;
+}
+
+static void (*magicians_curtain_layout_original)(id, SEL);
+static void (*curtain_vc_set_view_original)(id, SEL, id);
+static unsigned g_curtain_fix_hooked;
+static unsigned g_magicians_hidden_logged;
+static unsigned g_curtain_vc_hidden_logged;
+
+static void meizu_magicians_curtain_layout(id self, SEL sel) {
+ magicians_curtain_layout_original(self, sel);
+ ((void (*)(id, SEL, BOOL))objc_msgSend)(self, sel_registerName("setHidden:"), YES);
+ ((void (*)(id, SEL, double))objc_msgSend)(self, sel_registerName("setAlpha:"), 0.0);
+ if (!g_magicians_hidden_logged) {
+  g_magicians_hidden_logged = 1;
+  say("MEIZU DI: _SBSystemApertureMagiciansCurtainView hidden (prevents black block over pill content)");
+ }
+}
+
+static void meizu_curtain_vc_set_view(id self, SEL sel, id view) {
+ curtain_vc_set_view_original(self, sel, view);
+ if (view) {
+  ((void (*)(id, SEL, BOOL))objc_msgSend)(view, sel_registerName("setHidden:"), YES);
+  ((void (*)(id, SEL, double))objc_msgSend)(view, sel_registerName("setAlpha:"), 0.0);
+  if (!g_curtain_vc_hidden_logged) {
+   g_curtain_vc_hidden_logged = 1;
+   say("MEIZU DI: CurtainVC curtainView hidden");
+  }
+ }
+}
+
+static void install_magicians_curtain_fix(void) {
+ if (g_curtain_fix_hooked || meizu_dynamic_island_subtype() <= 0) return;
+ Class mc = objc_getClass("_SBSystemApertureMagiciansCurtainView");
+ Method mm = mc ? class_getInstanceMethod(mc, sel_registerName("layoutSubviews")) : NULL;
+ const char *menc = mm ? method_getTypeEncoding(mm) : NULL;
+ int ok1 = 0, ok2 = 0;
+ if (mm && (uintptr_t)method_getImplementation(mm) == 0x1c4b422c4ULL + slide && menc && !strcmp(menc, "v16@0:8")) {
+  magicians_curtain_layout_original = (void (*)(id, SEL))method_setImplementation(mm, (IMP)meizu_magicians_curtain_layout);
+  ok1 = 1;
+ } else {
+  say("MEIZU DI: MagiciansCurtain ABI mismatch imp=%lx enc=%s",
+      mm ? (unsigned long)((uintptr_t)method_getImplementation(mm) - slide) : 0UL, menc ? menc : "null");
+ }
+ Class cvc = objc_getClass("SBSystemApertureCurtainViewController");
+ Method cm = cvc ? class_getInstanceMethod(cvc, sel_registerName("setCurtainView:")) : NULL;
+ const char *cenc = cm ? method_getTypeEncoding(cm) : NULL;
+ if (cm && (uintptr_t)method_getImplementation(cm) == 0x1c4c53e7cULL + slide && cenc && !strcmp(cenc, "v24@0:8@16")) {
+  curtain_vc_set_view_original = (void (*)(id, SEL, id))method_setImplementation(cm, (IMP)meizu_curtain_vc_set_view);
+  ok2 = 1;
+ } else {
+  say("MEIZU DI: CurtainVC setCurtainView ABI mismatch imp=%lx enc=%s",
+      cm ? (unsigned long)((uintptr_t)method_getImplementation(cm) - slide) : 0UL, cenc ? cenc : "null");
+ }
+ if (ok1 || ok2) {
+  g_curtain_fix_hooked = 1;
+  say("MEIZU DI: curtain fix hooks installed (magician=%d vc=%d)", ok1, ok2);
+ }
+}
+
+static void install_aperture_metrics_hook(void) {
+ if (!g_aperture_metrics_hooked && meizu_dynamic_island_subtype() > 0) {
+  Class cls = objc_getClass("SBUISystemApertureLayoutMetrics");
+  if (!cls) {
+   say("MEIZU DI: SBUISystemApertureLayoutMetrics missing");
+  } else {
+   Method m = class_getInstanceMethod(cls, sel_registerName("minimumScreenEdgeInsets"));
+   const char *enc = m ? method_getTypeEncoding(m) : NULL;
+   if (!m || !enc || strcmp(enc, "{NSDirectionalEdgeInsets=dddd}16@0:8") != 0) {
+    say("MEIZU DI: minimumScreenEdgeInsets ABI mismatch (%s)", enc ? enc : "null");
+   } else {
+    aperture_min_insets_original = (MeizuDirInsets (*)(id, SEL))method_setImplementation(m, (IMP)meizu_aperture_min_edge_insets);
+    g_aperture_metrics_hooked = 1;
+    say("MEIZU DI: hooked -[SBUISystemApertureLayoutMetrics minimumScreenEdgeInsets] (dy=%.1f)", meizu_di_y_offset());
+   }
+   Method sm = class_getInstanceMethod(cls, sel_registerName("sensorRegionSize"));
+   const char *senc = sm ? method_getTypeEncoding(sm) : NULL;
+   if (sm && senc && !strcmp(senc, "{CGSize=dd}16@0:8")) {
+    aperture_sensor_size_original = (MeizuCGSize (*)(id, SEL))method_setImplementation(sm, (IMP)meizu_aperture_sensor_size);
+    say("MEIZU DI: hooked -[SBUISystemApertureLayoutMetrics sensorRegionSize] -> %.0fx%.0f", g_di_pill_w, g_di_pill_h);
+   } else {
+    say("MEIZU DI: sensorRegionSize ABI mismatch (%s)", senc ? senc : "null");
+   }
+  }
+ }
+ install_magicians_curtain_fix();
+}
+
+/* ---------- UISDisplayContext exclusionArea hook (replaces old notch rect over XPC) ---------- */
+
+extern void objc_release(id);
+static id (*uis_excl_original)(id, SEL);
+static void (*uis_encode_xpc_original)(id, SEL, id);
+static Class g_uis_ctx_cls;
+static Class g_uis_rect_cls;
+static Ivar g_uis_iv_excl;
+static Ivar g_uis_iv_sub;
+static id g_cached_excl_shape;
+static double g_cached_excl_top = -9999.0;
+static double g_cached_excl_w = -9999.0;
+static unsigned g_uis_xpc_logged;
+
+static int meizu_rect_needs_replace(MeizuCGRect cr, MeizuCGRect want) {
+ if (!__builtin_isfinite(cr.w) || !__builtin_isfinite(cr.h) || !__builtin_isfinite(cr.y)) return 1;
+ if (cr.w < 1.0 || cr.y < 1.5 || cr.w > 140.0) return 1;
+ if (__builtin_fabs(cr.y - want.y) > 0.5 || __builtin_fabs(cr.w - want.w) > 0.5) return 1;
+ return 0;
+}
+
+static id meizu_make_exclusion_shape(void) {
+ if (!g_uis_rect_cls) return nil;
+ MeizuCGRect r = meizu_di_pill_rect(360.0);
+ id obj = ((id (*)(Class, SEL))objc_msgSend)(g_uis_rect_cls, sel_registerName("alloc"));
+ if (!obj) return nil;
+ return ((id (*)(id, SEL, MeizuCGRect))objc_msgSend)(obj, sel_registerName("initWithRect:"), r);
+}
+
+static id meizu_cached_exclusion_shape(void) {
+ MeizuCGRect r = meizu_di_pill_rect(360.0);
+ if (!g_cached_excl_shape ||
+     __builtin_fabs(r.y - g_cached_excl_top) > 0.05 ||
+     __builtin_fabs(r.w - g_cached_excl_w) > 0.05) {
+  id fresh = meizu_make_exclusion_shape();
+  if (fresh) {
+   g_cached_excl_shape = fresh;
+   g_cached_excl_top = r.y;
+   g_cached_excl_w = r.w;
+  }
+ }
+ return g_cached_excl_shape;
+}
+
+static id meizu_uis_exclusion_area(id self, SEL sel) {
+ id orig = uis_excl_original(self, sel);
+ if (meizu_dynamic_island_subtype() <= 0) return orig;
+ if (!orig) return meizu_cached_exclusion_shape();
+ if (g_uis_rect_cls && ((BOOL (*)(id, SEL, Class))objc_msgSend)(orig, sel_registerName("isKindOfClass:"), g_uis_rect_cls)) {
+  MeizuCGRect r = ((MeizuCGRect (*)(id, SEL))objc_msgSend)(orig, sel_registerName("rect"));
+  MeizuCGRect want = meizu_di_pill_rect(360.0);
+  if (meizu_rect_needs_replace(r, want)) {
+   return meizu_cached_exclusion_shape();
+  }
+ }
+ return orig;
+}
+
+static void meizu_uis_encode_xpc(id self, SEL sel, id xpc_dict) {
+ const long want_sub = meizu_dynamic_island_subtype();
+ if (want_sub > 0) {
+  if (g_uis_iv_excl) {
+   id cur = object_getIvar(self, g_uis_iv_excl);
+   MeizuCGRect want = meizu_di_pill_rect(360.0);
+   MeizuCGRect cr = { 0, 0, 0, 0 };
+   int need_replace = (cur == NULL);
+   if (!need_replace && g_uis_rect_cls &&
+       ((BOOL (*)(id, SEL, Class))objc_msgSend)(cur, sel_registerName("isKindOfClass:"), g_uis_rect_cls)) {
+    cr = ((MeizuCGRect (*)(id, SEL))objc_msgSend)(cur, sel_registerName("rect"));
+    if (meizu_rect_needs_replace(cr, want)) need_replace = 1;
+   }
+   if (need_replace) {
+    id fresh = meizu_make_exclusion_shape();
+    if (fresh) {
+     object_setIvar(self, g_uis_iv_excl, fresh);
+     if (cur && cur != g_cached_excl_shape) {
+      objc_release(cur);
+     }
+     if (!g_uis_xpc_logged) {
+      g_uis_xpc_logged = 1;
+      say("MEIZU DI: UISDisplayContext XPC exclusionArea injected orig=(%.1f,%.1f,%.1f,%.1f) -> new=(%.1f,%.1f,%.1f,%.1f)",
+          cr.x, cr.y, cr.w, cr.h, want.x, want.y, want.w, want.h);
+     }
+    }
+   }
+  }
+  if (g_uis_iv_sub) {
+   unsigned long *sub_p = (unsigned long *)((char *)self + ivar_getOffset(g_uis_iv_sub));
+   if (*sub_p == 2436UL || *sub_p == 0UL) {
+    *sub_p = (unsigned long)want_sub;
+   }
+  }
+ }
+ uis_encode_xpc_original(self, sel, xpc_dict);
+}
+
+static void install_display_context_exclusion_hook(const char *proc_name) {
+ if (meizu_dynamic_island_subtype() <= 0) return;
+ Class ctx_cls = objc_getClass("UISDisplayContext");
+ Class rect_cls = objc_getClass("UISDisplaySingleRectShape");
+ if (!ctx_cls || !rect_cls) {
+  say("MEIZU DI: %s UISDisplayContext/Shape missing (%d/%d)",
+      proc_name ? proc_name : "?", ctx_cls != NULL, rect_cls != NULL);
+  return;
+ }
+ Method m_init = class_getInstanceMethod(rect_cls, sel_registerName("initWithRect:"));
+ Method m_rect = class_getInstanceMethod(rect_cls, sel_registerName("rect"));
+ Method m_excl = class_getInstanceMethod(ctx_cls, sel_registerName("exclusionArea"));
+ Method m_enc = class_getInstanceMethod(ctx_cls, sel_registerName("encodeWithXPCDictionary:"));
+ const char *e_init = m_init ? method_getTypeEncoding(m_init) : NULL;
+ const char *e_rect = m_rect ? method_getTypeEncoding(m_rect) : NULL;
+ const char *e_excl = m_excl ? method_getTypeEncoding(m_excl) : NULL;
+ const char *e_enc  = m_enc  ? method_getTypeEncoding(m_enc)  : NULL;
+ if (!m_init || (uintptr_t)method_getImplementation(m_init) != 0x193436944ULL + slide || !e_init ||
+     strcmp(e_init, "@48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16") != 0 ||
+     !m_rect || (uintptr_t)method_getImplementation(m_rect) != 0x19342545cULL + slide || !e_rect ||
+     strcmp(e_rect, "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8") != 0 ||
+     !m_excl || (uintptr_t)method_getImplementation(m_excl) != 0x193425518ULL + slide || !e_excl ||
+     strcmp(e_excl, "@16@0:8") != 0 ||
+     !m_enc || (uintptr_t)method_getImplementation(m_enc) != 0x193436c90ULL + slide || !e_enc ||
+     strcmp(e_enc, "v24@0:8@16") != 0) {
+  say("MEIZU DI: %s UISDisplayContext ABI mismatch", proc_name ? proc_name : "?");
+  return;
+ }
+ g_uis_ctx_cls = ctx_cls;
+ g_uis_rect_cls = rect_cls;
+ g_uis_iv_excl = class_getInstanceVariable(ctx_cls, "_exclusionArea");
+ g_uis_iv_sub = class_getInstanceVariable(ctx_cls, "_artworkSubtype");
+ uis_excl_original = (id (*)(id, SEL))method_setImplementation(m_excl, (IMP)meizu_uis_exclusion_area);
+ uis_encode_xpc_original = (void (*)(id, SEL, id))method_setImplementation(m_enc, (IMP)meizu_uis_encode_xpc);
+ say("MEIZU DI: %s hooked UISDisplayContext exclusionArea + XPC (excl_iv=%d sub_iv=%d)",
+     proc_name ? proc_name : "?", g_uis_iv_excl != NULL, g_uis_iv_sub != NULL);
+}
+
+/* ---------- _UIStatusBarVisualProvider_DynamicSplit geometry hooks ---------- */
+
+static double (*dynamic_split_height_original)(id, SEL);
+static double dynamic_split_height(id self, SEL sel) {
+ const double h = dynamic_split_height_original(self, sel);
+ double out = h + meizu_di_y_offset();
+ if (out < 42.0) out = 42.0;
+ return out;
+}
+
+static MeizuCGRect (*dynamic_split_sensor_rect_original)(id, SEL);
+static unsigned g_sensor_rect_logged;
+static MeizuCGRect dynamic_split_sensor_rect(id self, SEL sel) {
+ MeizuCGRect orig = dynamic_split_sensor_rect_original(self, sel);
+ double disp_w = ((double (*)(id, SEL))objc_msgSend)(self, sel_registerName("effectiveTargetDisplayWidth"));
+ if (__builtin_isfinite(disp_w) && disp_w >= 280.0 && disp_w <= 500.0) {
+  MeizuCGRect r = meizu_di_pill_rect(disp_w);
+  if (!g_sensor_rect_logged) {
+   g_sensor_rect_logged = 1;
+   say("MEIZU UI: DynamicSplit sensorAreaRect orig=(%.1f,%.1f,%.1f,%.1f) -> new=(%.1f,%.1f,%.1f,%.1f) dispW=%.1f",
+       orig.x, orig.y, orig.w, orig.h, r.x, r.y, r.w, r.h, disp_w);
+  }
+  return r;
+ }
+ return orig;
+}
+
+static MeizuDirInsets (*dynamic_split_edge_insets_original)(id, SEL);
+static unsigned g_edge_insets_logged;
+static MeizuDirInsets dynamic_split_edge_insets(id self, SEL sel) {
+ MeizuDirInsets orig = dynamic_split_edge_insets_original(self, sel);
+ double disp_w = ((double (*)(id, SEL))objc_msgSend)(self, sel_registerName("effectiveTargetDisplayWidth"));
+ if (__builtin_isfinite(disp_w) && disp_w >= 280.0 && disp_w <= 375.0) {
+  MeizuDirInsets out = { orig.top, 14.0, orig.bottom, 14.0 };
+  if (!g_edge_insets_logged) {
+   g_edge_insets_logged = 1;
+   say("MEIZU UI: DynamicSplit edgeInsets (%.1f,%.1f,%.1f,%.1f) -> (%.1f,%.1f,%.1f,%.1f)",
+       orig.top, orig.leading, orig.bottom, orig.trailing,
+       out.top, out.leading, out.bottom, out.trailing);
+  }
+  return out;
+ }
+ return orig;
+}
+
+static int patch_mg_file(const char *path, long want_subtype) {
+ FILE *f = fopen(path, "rb");
+ if (!f) return -1;
+ fseek(f, 0, SEEK_END);
+ long fsz = ftell(f);
+ fseek(f, 0, SEEK_SET);
+ if (fsz <= 0 || fsz > 1048576) { fclose(f); return -2; }
+ uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+ if (!buf) { fclose(f); return -3; }
+ size_t got = fread(buf, 1, (size_t)fsz, f);
+ fclose(f);
+ if (got != (size_t)fsz) { free(buf); return -4; }
+ CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, buf, (CFIndex)fsz, kCFAllocatorNull);
+ CFPropertyListFormat fmt = kCFPropertyListBinaryFormat_v1_0;
+ CFPropertyListRef pl = data ? CFPropertyListCreateWithData(kCFAllocatorDefault, data, kCFPropertyListMutableContainersAndLeaves, &fmt, NULL) : NULL;
+ if (data) CFRelease(data);
+ free(buf);
+ if (!pl || CFGetTypeID(pl) != CFDictionaryGetTypeID()) { if (pl) CFRelease(pl); return -5; }
+ CFMutableDictionaryRef root = (CFMutableDictionaryRef)pl;
+ CFMutableDictionaryRef cacheExtra = (CFMutableDictionaryRef)CFDictionaryGetValue(root, CFSTR("CacheExtra"));
+ if (!cacheExtra || CFGetTypeID(cacheExtra) != CFDictionaryGetTypeID()) {
+  cacheExtra = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  CFDictionarySetValue(root, CFSTR("CacheExtra"), cacheExtra);
+  CFRelease(cacheExtra);
+ }
+ CFMutableDictionaryRef oPeik = (CFMutableDictionaryRef)CFDictionaryGetValue(cacheExtra, CFSTR("oPeik/9e8lQWMszEjbPzng"));
+ if (!oPeik || CFGetTypeID(oPeik) != CFDictionaryGetTypeID()) {
+  oPeik = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+  CFDictionarySetValue(cacheExtra, CFSTR("oPeik/9e8lQWMszEjbPzng"), oPeik);
+  CFRelease(oPeik);
+ }
+ long target = want_subtype > 0 ? want_subtype : 2436;
+ CFNumberRef cur = (CFNumberRef)CFDictionaryGetValue(oPeik, CFSTR("ArtworkDeviceSubType"));
+ long curVal = -1;
+ if (cur && CFGetTypeID(cur) == CFNumberGetTypeID()) CFNumberGetValue(cur, kCFNumberLongType, &curVal);
+ if (curVal == target) {
+  CFRelease(pl);
+  say("MEIZU DI: MobileGestalt %s already ArtworkDeviceSubType=%ld", path, target);
+  return 0;
+ }
+ CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberLongType, &target);
+ CFDictionarySetValue(oPeik, CFSTR("ArtworkDeviceSubType"), num);
+ CFRelease(num);
+ CFDataRef outData = CFPropertyListCreateData(kCFAllocatorDefault, pl, fmt, 0, NULL);
+ CFRelease(pl);
+ if (!outData) return -6;
+ char tmp[512];
+ snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+ FILE *wf = fopen(tmp, "wb");
+ if (!wf) {
+  int e = errno;
+  CFRelease(outData);
+  say("MEIZU DI: fopen %s failed errno=%d", tmp, e);
+  return -7;
+ }
+ size_t outLen = (size_t)CFDataGetLength(outData);
+ size_t wr = fwrite(CFDataGetBytePtr(outData), 1, outLen, wf);
+ fclose(wf);
+ CFRelease(outData);
+ if (wr != outLen) { unlink(tmp); return -8; }
+ chmod(tmp, 0644);
+ if (rename(tmp, path) != 0) {
+  int e = errno;
+  unlink(tmp);
+  say("MEIZU DI: rename %s failed errno=%d", path, e);
+  return -9;
+ }
+ say("MEIZU DI: MobileGestalt patched %s ArtworkDeviceSubType=%ld (was %ld)", path, target, curVal);
+ return 1;
+}
+
+static void apply_dynamic_island_gestalt(void) {
+ const long want = meizu_dynamic_island_subtype();
+ int touched = 0;
+ const char *fixed = "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist";
+ if (patch_mg_file(fixed, want) >= 0) touched++;
+ DIR *d = opendir("/private/var/containers/Shared/SystemGroup");
+ if (d) {
+  struct dirent *e;
+  while ((e = readdir(d))) {
+   if (e->d_name[0] == '.') continue;
+   char p[512];
+   snprintf(p, sizeof(p), "/private/var/containers/Shared/SystemGroup/%s/Library/Caches/com.apple.MobileGestalt.plist", e->d_name);
+   if (strcmp(p, fixed) != 0 && patch_mg_file(p, want) >= 0) touched++;
+  }
+  closedir(d);
+ }
+ if (!touched) say("MEIZU DI: no MobileGestalt cache file found/writable yet (want=%ld)", want);
+}
+
+static void probe_dynamic_island_state(void) {
+ typedef int (*mgs32_fn)(CFStringRef, int);
+ typedef long long (*sbf_sub_fn)(void);
+ typedef long long (*sbf_home_fn)(void);
+ typedef long long (*sbh_screen_fn)(void);
+ typedef _Bool (*sbh_has_home_fn)(long long);
+ mgs32_fn mg_s32 = (mgs32_fn)dlsym(RTLD_DEFAULT, "MGGetSInt32Answer");
+ sbf_sub_fn sbf = (sbf_sub_fn)dlsym(RTLD_DEFAULT, "SBFEffectiveArtworkSubtype");
+ sbf_home_fn sbf_home = (sbf_home_fn)dlsym(RTLD_DEFAULT, "SBFEffectiveHomeButtonType");
+ sbh_screen_fn sbh_scr = (sbh_screen_fn)dlsym(RTLD_DEFAULT, "SBHScreenTypeForCurrentDevice");
+ sbh_has_home_fn sbh_hh = (sbh_has_home_fn)dlsym(RTLD_DEFAULT, "SBHScreenTypeHasHomeButton");
+ int mg_hb = mg_s32 ? mg_s32(CFSTR("JwLB44/jEB8aFDpXQ16Tuw"), -1) : -2;
+ Class bs_cls = objc_getClass("BSPlatform");
+ id bs_inst = bs_cls ? ((id (*)(Class, SEL))objc_msgSend)(bs_cls, sel_registerName("sharedInstance")) : NULL;
+ long bs_hb = bs_inst ? ((long (*)(id, SEL))objc_msgSend)(bs_inst, sel_registerName("homeButtonType")) : -1;
+ long long sbfv = sbf ? sbf() : -1;
+ long long sbfh = sbf_home ? sbf_home() : -1;
+ long long sbh_st = sbh_scr ? sbh_scr() : -1;
+ int sbh_has = (sbh_hh && sbh_st >= 0) ? (sbh_hh(sbh_st) ? 1 : 0) : -1;
+ int has_ap = objc_getClass("SBSystemApertureController") != NULL ? 1 : 0;
+ say("MEIZU DI: state MGHB=%d BSHomeBtn=%ld SBFHomeBtn=%lld SBFSubtype=%lld SBHScreen=%lld SBHHasHome=%d ApertureClass=%d want=%ld di-y=%.1f",
+     mg_hb, bs_hb, sbfh, sbfv, sbh_st, sbh_has, has_ap, meizu_dynamic_island_subtype(), meizu_di_y_offset());
+}
 static void *(*renderer_original)(void *);
 static unsigned renderer_failed;
 static void *renderer(void *server){
@@ -577,9 +1137,294 @@ static void d432_send(id self,SEL cmd,id event){
    say("MEIZU D432 app touch phase %ld window %s view %s",phase,object_getClassName(self),view?object_getClassName(view):"none");}}
  d432_send0(self,cmd,event);}
 static void open_start(void){pthread_t t;if(!pthread_create(&t,NULL,open_thread,NULL))pthread_detach(t);}
+typedef struct { double width, height; } MeizuSize;
+typedef struct { double x, y; } MeizuPoint;
+typedef struct { double x, y; MeizuSize size; } MeizuRect;
+typedef struct { double top, left, bottom, right; } MeizuInsets;
+typedef MeizuInsets (*MeizuControlCenterInsets)(id, SEL, MeizuSize, MeizuRect, MeizuInsets, long);
+
+static Method checked_layout_method(const char *cls, const char *name, uintptr_t address,
+    const char *encoding)
+{
+    Method method = checked_method(cls, name, address);
+    return method && !strcmp(method_getTypeEncoding(method), encoding) ? method : NULL;
+}
+
+static MeizuControlCenterInsets status_bar_insets_original;
+static MeizuControlCenterInsets slide_up_insets_original;
+
+static MeizuInsets center_control_center_modules(MeizuInsets insets, MeizuSize content,
+    MeizuRect bounds, MeizuInsets safe, long orientation)
+{
+    if ((orientation != 1 && orientation != 2) ||
+        !__builtin_isfinite(bounds.size.width) || !__builtin_isfinite(bounds.size.height) ||
+        !(content.width > 0 && bounds.size.width < bounds.size.height &&
+          safe.left >= 0 && safe.right >= 0)) {
+        return insets;
+    }
+
+    const double spare = bounds.size.width - safe.left - safe.right - content.width;
+    if (spare > 0) {
+        insets.left = safe.left + spare / 2;
+        insets.right = safe.right + spare / 2;
+    }
+    return insets;
+}
+
+static MeizuInsets status_bar_insets(id self, SEL sel, MeizuSize content, MeizuRect bounds,
+    MeizuInsets safe, long orientation)
+{
+    const MeizuInsets insets = status_bar_insets_original(self, sel, content, bounds, safe, orientation);
+    return center_control_center_modules(insets, content, bounds, safe, orientation);
+}
+
+static MeizuInsets slide_up_insets(id self, SEL sel, MeizuSize content, MeizuRect bounds,
+    MeizuInsets safe, long orientation)
+{
+    const MeizuInsets insets = slide_up_insets_original(self, sel, content, bounds, safe, orientation);
+    return center_control_center_modules(insets, content, bounds, safe, orientation);
+}
+
+static void install_control_center_layout(void)
+{
+    const char *selector = "_edgeInsetsForContentSize:withinBounds:contentEdgeInsets:orientation:";
+    const char *encoding = "{UIEdgeInsets=dddd}104@0:8{CGSize=dd}16"
+        "{CGRect={CGPoint=dd}{CGSize=dd}}32{UIEdgeInsets=dddd}64q96";
+    // Match the implementations and calling convention in the 20F66 shared cache.
+    Method status = checked_method("CCUIOverlayStatusBarPresentationProvider", selector, 0x1c431e5e4ULL);
+    Method slide_up = checked_method("CCUIOverlaySlideUpPresentationProvider", selector, 0x1c4321374ULL);
+    if (!status || !slide_up || strcmp(method_getTypeEncoding(status), encoding) ||
+        strcmp(method_getTypeEncoding(slide_up), encoding)) {
+        return;
+    }
+
+    status_bar_insets_original = (MeizuControlCenterInsets)method_getImplementation(status);
+    slide_up_insets_original = (MeizuControlCenterInsets)method_getImplementation(slide_up);
+    method_setImplementation(status, (IMP)status_bar_insets);
+    method_setImplementation(slide_up, (IMP)slide_up_insets);
+    say("MEIZU UI: Control Center portrait layout installed");
+}
+
+static MeizuPoint (*volume_center_original)(id, SEL, long, MeizuSize, MeizuRect, _Bool);
+static void (*volume_layout_original)(id, SEL);
+static Ivar volume_slider, volume_label, volume_tracking;
+
+static _Bool volume_hud_is_vertical(id self)
+{
+    return ((unsigned long (*)(id, SEL))objc_msgSend)(self, sel_registerName("axis")) == 2;
+}
+
+static MeizuPoint volume_center(id self, SEL sel, long state, MeizuSize size, MeizuRect bounds,
+    _Bool use_spring)
+{
+    MeizuPoint center = volume_center_original(self, sel, state, size, bounds, use_spring);
+    const MeizuPoint orig = center;
+    const double offset = center.x - bounds.x;
+    if (volume_hud_is_vertical(self) && bounds.size.height > bounds.size.width &&
+        __builtin_isfinite(bounds.size.width) && offset < bounds.size.width / 2) {
+        // Negative offsets place the hidden HUD just outside the opposite edge.
+        center.x = bounds.x + bounds.size.width - offset;
+        double target_y = bounds.y + bounds.size.height * meizu_volume_y_ratio();
+        const double min_y = bounds.y + size.height * 0.5 + 32.0;
+        const double max_y = bounds.y + bounds.size.height - size.height * 0.5 - 32.0;
+        if (__builtin_isfinite(size.height) && min_y <= max_y) {
+            if (target_y < min_y) target_y = min_y;
+            if (target_y > max_y) target_y = max_y;
+        }
+        center.y = target_y;
+        static unsigned logged;
+        if (logged++ < 4) {
+            say("MEIZU UI: volume center state=%ld orig=(%.1f,%.1f) -> new=(%.1f,%.1f) bounds=%.0fx%.0f size=%.0fx%.0f",
+                state, orig.x, orig.y, center.x, center.y,
+                bounds.size.width, bounds.size.height, size.width, size.height);
+        }
+    }
+    return center;
+}
+
+static void volume_layout(id self, SEL sel)
+{
+    volume_layout_original(self, sel);
+    if (!volume_hud_is_vertical(self)) {
+        return;
+    }
+
+    id slider = object_getIvar(self, volume_slider);
+    if (!slider) {
+        return;
+    }
+    id (*object_message)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+    MeizuRect (*rect_message)(id, SEL) = (MeizuRect (*)(id, SEL))objc_msgSend;
+    MeizuPoint (*point_message)(id, SEL) = (MeizuPoint (*)(id, SEL))objc_msgSend;
+    SEL superview = sel_registerName("superview");
+    SEL center = sel_registerName("center");
+    SEL frame = sel_registerName("frame");
+    id parent = object_message(slider, superview);
+    if (!parent) {
+        return;
+    }
+    const MeizuRect bounds = rect_message(parent, sel_registerName("bounds"));
+    const MeizuPoint slider_center = point_message(slider, center);
+    if (slider_center.x <= bounds.x + bounds.size.width / 2) {
+        return;
+    }
+
+    id tracking = object_getIvar(self, volume_tracking);
+    if (tracking && tracking != slider && object_message(tracking, superview) == parent) {
+        MeizuPoint hit_center = point_message(tracking, center);
+        hit_center.x = slider_center.x;
+        hit_center.y = slider_center.y;
+        ((void (*)(id, SEL, MeizuPoint))objc_msgSend)(tracking, sel_registerName("setCenter:"), hit_center);
+    }
+    id label = object_getIvar(self, volume_label);
+    if (label && object_message(label, superview) == parent) {
+        const MeizuRect slider_frame = rect_message(slider, frame);
+        MeizuRect label_frame = rect_message(label, frame);
+        const double inside = slider_frame.x - label_frame.size.width - 10;
+        int moved = 0;
+        if (label_frame.x >= slider_frame.x && inside >= bounds.x) {
+            label_frame.x = inside;
+            moved = 1;
+        }
+        const double want_y = slider_frame.y + (slider_frame.size.height - label_frame.size.height) * 0.5;
+        if (__builtin_isfinite(want_y) && __builtin_fabs(label_frame.y - want_y) > 2.0) {
+            label_frame.y = want_y;
+            moved = 1;
+        }
+        if (moved) {
+            ((void (*)(id, SEL, MeizuRect))objc_msgSend)(label, sel_registerName("setFrame:"), label_frame);
+        }
+    }
+}
+
+static void install_volume_layout(void)
+{
+    const char *name = "SBElasticVolumeViewController";
+    Method center = checked_layout_method(name, "centerForState:containerViewSize:bounds:useSpringData:",
+        0x1c4ca3f48ULL, "{CGPoint=dd}76@0:8q16{CGSize=dd}24{CGRect={CGPoint=dd}{CGSize=dd}}40B72");
+    Method layout = checked_layout_method(name, "viewWillLayoutSubviews", 0x1c4c9b970ULL, "v16@0:8");
+    Method axis = checked_layout_method(name, "axis", 0x1c4c9db68ULL, "Q16@0:8");
+    if (!center || !layout || !axis) {
+        return;
+    }
+    Class cls = objc_getClass(name);
+    volume_slider = class_getInstanceVariable(cls, "_sliderContainerView");
+    volume_label = class_getInstanceVariable(cls, "_labelContainerView");
+    volume_tracking = class_getInstanceVariable(cls, "_touchTrackingView");
+    if (!volume_slider || !volume_label || !volume_tracking ||
+        ivar_getTypeEncoding(volume_slider)[0] != '@' || ivar_getTypeEncoding(volume_label)[0] != '@' ||
+        ivar_getTypeEncoding(volume_tracking)[0] != '@') {
+        return;
+    }
+    volume_center_original = (MeizuPoint (*)(id, SEL, long, MeizuSize, MeizuRect, _Bool))method_getImplementation(center);
+    volume_layout_original = (void (*)(id, SEL))method_getImplementation(layout);
+    // Both implementations are inherited. Scope the overrides to the volume controller.
+    class_replaceMethod(cls, method_getName(center), (IMP)volume_center, method_getTypeEncoding(center));
+    class_replaceMethod(cls, method_getName(layout), (IMP)volume_layout, method_getTypeEncoding(layout));
+    say("MEIZU UI: right-side volume layout installed (y-ratio=%.2f)", meizu_volume_y_ratio());
+}
+
+static id (*home_layout_original)(id, SEL, unsigned long, unsigned long);
+
+static id home_layout(id self, SEL sel, unsigned long screen_type, unsigned long options)
+{
+    Class screen_class = objc_getClass("UIScreen");
+    id screen = ((id (*)(Class, SEL))objc_msgSend)(screen_class, sel_registerName("mainScreen"));
+    if (!screen) {
+        return home_layout_original(self, sel, screen_type, options);
+    }
+
+    MeizuRect (*get_rect)(id, SEL) = (MeizuRect (*)(id, SEL))objc_msgSend;
+    double (*get_scale)(id, SEL) = (double (*)(id, SEL))objc_msgSend;
+    const MeizuRect reference = get_rect(screen, sel_registerName("_referenceBounds"));
+    const MeizuRect native = get_rect(screen, sel_registerName("nativeBounds"));
+    const double scale = get_scale(screen, sel_registerName("scale"));
+    const double native_scale = get_scale(screen, sel_registerName("nativeScale"));
+    const unsigned long original_type = screen_type;
+    // Only substitute the standard iPhone X metrics for the zoomed profile
+    // selected by the 20F66 classifier on this exact panel geometry.
+    if ((screen_type == 4 || screen_type == 0) && reference.size.width == 360 && reference.size.height == 780 &&
+        native.size.width == 1080 && native.size.height == 2340 && scale == 3 && native_scale == 3) {
+        screen_type = 3;
+    }
+    static unsigned samples;
+    if (samples++ < 4) {
+        const MeizuRect bounds = get_rect(screen, sel_registerName("bounds"));
+        say("MEIZU UI: home screen type %lu -> %lu bounds %.0fx%.0f ref %.0fx%.0f native %.0fx%.0f scale %.2f/%.2f",
+            original_type, screen_type, bounds.size.width, bounds.size.height, reference.size.width,
+            reference.size.height, native.size.width, native.size.height, scale, native_scale);
+    }
+    return home_layout_original(self, sel, screen_type, options);
+}
+
+static void install_home_layout(void)
+{
+    const char *rect = "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8";
+    Method init = checked_layout_method("SBHDefaultIconListLayoutProvider", "initWithScreenType:layoutOptions:",
+        0x1c455537cULL, "@32@0:8Q16Q24");
+    if (!init || !checked_layout_method("UIScreen", "_referenceBounds", 0x188e778a4ULL, rect) ||
+        !checked_layout_method("UIScreen", "bounds", 0x188edcdb0ULL, rect) ||
+        !checked_layout_method("UIScreen", "nativeBounds", 0x1891d9458ULL, rect) ||
+        !checked_layout_method("UIScreen", "scale", 0x188dbfebcULL, "d16@0:8") ||
+        !checked_layout_method("UIScreen", "nativeScale", 0x189017bc4ULL, "d16@0:8")) {
+        return;
+    }
+    home_layout_original = (id (*)(id, SEL, unsigned long, unsigned long))method_getImplementation(init);
+    method_setImplementation(init, (IMP)home_layout);
+}
+
+static double (*status_base_font_original)(id, SEL);
+static MeizuInsets (*status_expanded_insets_original)(id, SEL);
+
+static double status_base_font(id self, SEL sel)
+{
+    const double size = status_base_font_original(self, sel);
+    return size >= 10 && size <= 20 ? size + 1 : size;
+}
+
+static MeizuInsets status_expanded_insets(id self, SEL sel)
+{
+    MeizuInsets insets = status_expanded_insets_original(self, sel);
+    if (insets.left >= 0 && insets.right >= 0 && insets.left <= 28 && insets.right <= 28) {
+        insets.left += 3;
+        insets.right += 3;
+    }
+    return insets;
+}
+
+static void install_status_layout(void)
+{
+    Class split = objc_getClass("_UIStatusBarVisualProvider_Split");
+    SEL selector = sel_registerName("baseFontSize");
+    Method method = split ? class_getClassMethod(split, selector) : NULL;
+    if (method && (uintptr_t)method_getImplementation(method) == 0x189aabef0ULL + slide &&
+        !strcmp(method_getTypeEncoding(method), "d16@0:8")) {
+        status_base_font_original = (double (*)(id, SEL))method_getImplementation(method);
+        method_setImplementation(method, (IMP)status_base_font);
+    }
+    Method insets = checked_layout_method("_UIStatusBarVisualProvider_Split1080",
+        "expandedEdgeInsets", 0x189aac070ULL, "{NSDirectionalEdgeInsets=dddd}16@0:8");
+    if (insets) {
+        Class cls = objc_getClass("_UIStatusBarVisualProvider_Split1080");
+        status_expanded_insets_original = (MeizuInsets (*)(id, SEL))method_getImplementation(insets);
+        class_replaceMethod(cls, method_getName(insets), (IMP)status_expanded_insets,
+            method_getTypeEncoding(insets));
+    }
+}
+
 /* D447: a thread made in +load runs (dlopen, dlsym) beside the main thread's image initializers; the intermittent NSString
  * crash happens in that window. The main queue is first served after all of them. */
-static void d447_late(void *unused){(void)unused;open_start();d425_start();say("MEIZU D447 late threads started");}
+static void d447_late(void *unused)
+{
+    (void)unused;
+    install_control_center_layout();
+    install_volume_layout();
+    open_start();
+    d425_start();
+    install_aperture_metrics_hook();
+    probe_dynamic_island_state();
+    say("MEIZU D447 late threads started");
+}
 static void net_diag_start(void){pthread_t t;if(!pthread_create(&t,NULL,net_diag_thread,NULL))pthread_detach(t);}
 static void tap_wake_ticker(void){
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),dispatch_get_main_queue(),^{tap_wake_poll();tap_wake_ticker();});
@@ -604,8 +1449,44 @@ static id status_alloc(id self,SEL cmd){(void)self;return ((id(*)(Class,SEL))obj
 static id status_alloc_zone(id self,SEL cmd,void *zone){(void)self;return ((id(*)(Class,SEL,void*))objc_msgSend)(status_split,cmd,zone);}
 static void status_provider(void){
  Class fallback=objc_getClass("_UIStatusBarVisualProvider_Fallback");
- status_split=objc_getClass("_UIStatusBarVisualProvider_Split1080");
+ Class split1080=objc_getClass("_UIStatusBarVisualProvider_Split1080");
+ Class dyn_med=objc_getClass("_UIStatusBarVisualProvider_DynamicSplitMedium");
+ Class dyn=objc_getClass("_UIStatusBarVisualProvider_DynamicSplit");
+ const long want_di=meizu_dynamic_island_subtype();
+ if(want_di>0){
+  status_split=dyn_med ? dyn_med : (dyn ? dyn : split1080);
+ }else{
+  status_split=split1080;
+ }
  if(!fallback || !status_split)return;
+ if(status_split==split1080){
+  install_status_layout();
+ }else if(dyn){
+  Method hm=class_getClassMethod(dyn,sel_registerName("height"));
+  const char *henc=hm ? method_getTypeEncoding(hm) : NULL;
+  if(hm && (uintptr_t)method_getImplementation(hm)==0x1899eff18ULL+slide && henc && !strcmp(henc,"d16@0:8")){
+   dynamic_split_height_original=(double(*)(id,SEL))method_setImplementation(hm,(IMP)dynamic_split_height);
+   say("MEIZU UI: hooked DynamicSplit height (di-y=%.1f)",meizu_di_y_offset());
+  }
+  Method sm=class_getInstanceMethod(dyn,sel_registerName("sensorAreaRect"));
+  const char *senc=sm ? method_getTypeEncoding(sm) : NULL;
+  if(sm && (uintptr_t)method_getImplementation(sm)==0x1899f00b4ULL+slide && senc && !strcmp(senc,"{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8")){
+   dynamic_split_sensor_rect_original=(MeizuCGRect(*)(id,SEL))method_setImplementation(sm,(IMP)dynamic_split_sensor_rect);
+   say("MEIZU UI: hooked DynamicSplit sensorAreaRect");
+  } else {
+   say("MEIZU UI: DynamicSplit sensorAreaRect ABI mismatch imp=%lx enc=%s",
+       sm ? (unsigned long)((uintptr_t)method_getImplementation(sm)-slide) : 0UL, senc ? senc : "null");
+  }
+  Method em=class_getInstanceMethod(dyn,sel_registerName("edgeInsets"));
+  const char *eenc=em ? method_getTypeEncoding(em) : NULL;
+  if(em && (uintptr_t)method_getImplementation(em)==0x1899f0078ULL+slide && eenc && !strcmp(eenc,"{NSDirectionalEdgeInsets=dddd}16@0:8")){
+   dynamic_split_edge_insets_original=(MeizuDirInsets(*)(id,SEL))method_setImplementation(em,(IMP)dynamic_split_edge_insets);
+   say("MEIZU UI: hooked DynamicSplit edgeInsets");
+  } else {
+   say("MEIZU UI: DynamicSplit edgeInsets ABI mismatch imp=%lx enc=%s",
+       em ? (unsigned long)((uintptr_t)method_getImplementation(em)-slide) : 0UL, eenc ? eenc : "null");
+  }
+ }
  Class chain[8];unsigned depth=0;
  for(Class c=status_split;c && depth<8;c=class_getSuperclass(c)){
   BOOL common=NO;
@@ -624,7 +1505,8 @@ static void status_provider(void){
  }
  class_replaceMethod(object_getClass(fallback),sel_registerName("alloc"),(IMP)status_alloc,"@16@0:8");
  class_replaceMethod(object_getClass(fallback),sel_registerName("allocWithZone:"),(IMP)status_alloc_zone,"@24@0:8^v16");
- fprintf(stderr,"MEIZU UI: 1080 split status provider installed; panel geometry unchanged\n");
+ const char *spname=class_getName(status_split);
+ say("MEIZU UI: %s status provider installed (di-y=%.1f)",spname?spname:"?",meizu_di_y_offset());
 }
 /* Camera-only Core Image prewarming dereferences an unavailable GPU entry
  * on this development root. Keep mediaserverd alive for real software HEIC
@@ -912,10 +1794,14 @@ static void initialize(void){
  CFPreferencesSetAppValue(CFSTR("CAEnableDeepFramebuffer"),kCFBooleanFalse,kCFPreferencesCurrentApplication);
  CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"),kCFBooleanFalse,kCFPreferencesCurrentApplication);
  CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"),kCFBooleanFalse,kCFPreferencesCurrentApplication);
+ CFPreferencesSetAppValue(CFSTR("ForceHasNoHomeButton"),kCFBooleanTrue,kCFPreferencesCurrentApplication);
+ install_home_button_fix(name);
+ install_artwork_subtype_override(name);
  if(!strcmp(name,"wpa_supplicant")){setvbuf(stdout,NULL,_IOLBF,0);setvbuf(stderr,NULL,_IOLBF,0);klog("MEIZU WPA: compat loaded in wpa_supplicant (line-buffered output)");return;}
  if(!strcmp(name,"mediaserverd")){
   _dyld_register_func_for_add_image(media_image_added);
  }else if(!strcmp(name,"backboardd")){
+  install_display_context_exclusion_hook(name);
   event(2);
   Class pc=objc_getClass("BSPathProviderFactory");Method pm=pc?class_getClassMethod(pc,sel_registerName("pathProviderForSystemContainerForCurrentProcess")):NULL;
   if(pm)provider_original=(id(*)(id,SEL))method_setImplementation(pm,(IMP)provider);
@@ -941,7 +1827,11 @@ static void initialize(void){
   dispatch_async_f(dispatch_get_main_queue(),NULL,d447_late);   /* D447: open_start and d425_start, after the initializers */
   /* D436: the D428 launch image hooks, the D429 trigger and the D432 touch hook are no longer installed (SpringBoard crash suspects) */
   (void)d428_start;(void)d429_start;(void)d432_send;
+  apply_dynamic_island_gestalt();
+  install_display_context_exclusion_hook(name);
+  install_aperture_metrics_hook();
   status_provider();
+  install_home_layout();
   Method a=checked_method("SBLockdownManager","_setupActivationState",0x1c4bc8dfcULL);
   Method b=checked_method("SBSetupManager","_setSetupRequiredReason:",0x1c4cdd3a4ULL);
   if(a && b){
