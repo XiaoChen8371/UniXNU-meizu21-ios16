@@ -24,3 +24,14 @@ Meizu21GmuFirmwareImage.h
 __pycache__/
 *.pyc
 .DS_Store
+
+# Local build/debug artifacts & personal logs (never commit)
+*.log
+*.bak*
+*.orig
+*.dylib
+*.efi
+*.o
+*.ipa
+*.sqlite*
+*.sql
