@@ -163,7 +163,7 @@ static int mzaMsiTarget(uint32_t *lo,uint32_t *hi,uint32_t *data){*lo=(uint32_t)
 static void mzaPoll(void){nw_wifi_irq_mode(0);nw_wifi_poll();}
 
 /* the test: scan, list what the radio hears */
-static volatile uint32_t gMzaScanDone,gMzaState;static volatile uint32_t gMzaJoinPending;static volatile uint32_t gMzaRejoin,gMzaLeave;static char gMzaJoinSsid[40],gMzaJoinPass[72];
+static volatile uint32_t gMzaScanDone,gMzaState;static volatile uint32_t gMzaJoinPending,gMzaJoinAuto;static volatile uint32_t gMzaRejoin,gMzaLeave;static char gMzaJoinSsid[40],gMzaJoinPass[72];static uint32_t gMzaJoinSsidLen,gMzaJoinPassLen;
 static void mzaOnScanDone(void){gMzaScanDone=1;}
 static void mzaOnConnect(int r){IOLog("WIFI-MOD: connect result %d\n",r);}
 static void mzaOnLost(int r){IOLog("WIFI-MOD: link lost %d\n",r);}
@@ -303,14 +303,24 @@ static void mzaThread(void *,wait_result_t){
     char sid[33];unsigned l=st.ssid_len>32?32:st.ssid_len;memcpy(sid,st.ssid,l);sid[l]=0;
     IOLog("WIFI-MOD: link state %u result %d ssid \"%s\" bssid %02x:%02x:%02x:%02x:%02x:%02x %u MHz %d dBm\n",st.state,st.result,sid,st.bssid[0],st.bssid[1],st.bssid[2],st.bssid[3],st.bssid[4],st.bssid[5],st.freq_mhz,(int)st.signal_dbm);}
    if(!joined&&now-lastScan>25000&&gMzaCtlClient){lastScan=now;const int sr=nw_wifi_scan(nullptr,0);IOLog("WIFI-MOD: scan request -> %d\n",sr);}
-   if(gMzaLeave){gMzaLeave=0;IOLog("WIFI-MOD: D398 serial leave\n");disconnect_user();}
+   if(gMzaLeave){gMzaLeave=0;gAutoJoinGuard=false;joined=false;memset(&gLast,0,sizeof gLast);IOLog("WIFI-MOD: leave requested\n");disconnect_user();}
    if(gMzaRejoin&&gMzaCtlClient){gMzaRejoin=0;
     if(!gKeep.valid)IOLog("WIFI-MOD: D398 rejoin: nothing kept, join once from the phone first\n");
     else{disconnect_user();gAssocResult=kAssocPending;gUserJoin=true;gLinkSuppressed=false;__atomic_store_n(&gJoinPending,true,__ATOMIC_RELEASE);
      const int r=nw_wifi_connect(gKeep.ssid,gKeep.ssidLen,nullptr,gKeep.passLen?gKeep.pass:nullptr,gKeep.passLen);IOLog("WIFI-MOD: D398 rejoin -> %d\n",r);}}
-   if(gMzaJoinPending&&gMzaCtlClient){gMzaJoinPending=0;joined=true;
-    const int jr=nw_wifi_connect((const uint8_t*)gMzaJoinSsid,strlen(gMzaJoinSsid),nullptr,gMzaJoinPass[0]?gMzaJoinPass:nullptr,strlen(gMzaJoinPass));
-    IOLog("WIFI-MOD: join request -> %d\n",jr);bzero(gMzaJoinPass,sizeof gMzaJoinPass);}
+   if(gMzaJoinPending&&gMzaCtlClient){
+    const uint32_t isAuto=gMzaJoinAuto; gMzaJoinPending=0; gMzaJoinAuto=0; joined=true;
+    const uint32_t sl=gMzaJoinSsidLen?gMzaJoinSsidLen:(uint32_t)strlen(gMzaJoinSsid);
+    const uint32_t pl=gMzaJoinPassLen;
+    gAssocResult=kAssocPending;gUserJoin=true;gLinkSuppressed=false;gKeyed=(pl>0);
+    gAutoJoinGuard=(isAuto!=0);
+    __atomic_store_n(&gJoinPending,true,__ATOMIC_RELEASE);
+    memset(&gLast,0,sizeof gLast);
+    if(sl>0&&sl<=32){gLast.valid=true;gLast.ssidLen=sl;memcpy(gLast.ssid,gMzaJoinSsid,sl);gLast.passLen=pl;if(pl>0&&pl<=64)memcpy(gLast.pass,gMzaJoinPass,pl);gKeep=gLast;}
+    const int jr=nw_wifi_connect((const uint8_t*)gMzaJoinSsid,sl,nullptr,pl?gMzaJoinPass:nullptr,pl);
+    IOLog("WIFI-MOD: join request (auto=%u ssidLen=%u keyLen=%u) -> %d\n",isAuto,sl,pl,jr);
+    if(jr){gAssocResult=kAssocFailed;__atomic_store_n(&gJoinPending,false,__ATOMIC_RELEASE);}
+    bzero(gMzaJoinPass,sizeof gMzaJoinPass);gMzaJoinPassLen=0;}
   }
   if(dbg&&nw_wifi_stats.stage>=4){
    switch(phase){
@@ -355,6 +365,116 @@ static bool mzwAth12kStart(void){
 extern "C" void meizu_wifi_rejoin(void){gMzaRejoin=1;}
 extern "C" void meizu_wifi_leave(void){gMzaLeave=1;}
 extern "C" int meizu_wifi_join(const char *ssid,const char *pass){
- if(!ssid||!*ssid||strlen(ssid)>32||strlen(pass?pass:"")>64)return -1;
- strlcpy(gMzaJoinSsid,ssid,sizeof gMzaJoinSsid);strlcpy(gMzaJoinPass,pass?pass:"",sizeof gMzaJoinPass);gMzaJoinPending=1;return 0;
+ if(!ssid||!*ssid)return -1;
+ const size_t sl=strlen(ssid),pl=strlen(pass?pass:"");
+ if(sl>32||pl>64)return -1;
+ memset(gMzaJoinSsid,0,sizeof gMzaJoinSsid);memset(gMzaJoinPass,0,sizeof gMzaJoinPass);
+ memcpy(gMzaJoinSsid,ssid,sl);gMzaJoinSsidLen=(uint32_t)sl;
+ if(pl)memcpy(gMzaJoinPass,pass,pl);gMzaJoinPassLen=(uint32_t)pl;
+ gMzaJoinAuto=0;gMzaJoinPending=1;return 0;
+}
+
+/* Stage 12t: hex-safe Wi-Fi status/scan/auto-join/export bridge for root daemon (meizu-ipa-installer) */
+static void mzaHexEnc(const uint8_t *in,unsigned len,char *out,unsigned cap){
+ static const char H[]="0123456789abcdef";
+ if(!out||cap<2)return;
+ if(!in||!len){out[0]='-';out[1]=0;return;}
+ unsigned p=0;
+ for(unsigned i=0;i<len&&p+2<cap;i++){out[p++]=H[in[i]>>4];out[p++]=H[in[i]&15];}
+ out[p]=0;
+}
+static int mzaHexVal(char c){
+ if(c>='0'&&c<='9')return c-'0';
+ if(c>='a'&&c<='f')return c-'a'+10;
+ if(c>='A'&&c<='F')return c-'A'+10;
+ return -1;
+}
+static int mzaHexDec(const char *s,uint8_t *out,unsigned maxLen){
+ if(!s||!s[0]||(s[0]=='-'&&s[1]==0))return 0;
+ unsigned n=0;
+ while(s[0]&&s[0]!=' '&&s[0]!='\t'){
+  int hi=mzaHexVal(s[0]),lo=s[1]?mzaHexVal(s[1]):-1;
+  if(hi<0||lo<0||n>=maxLen)return -1;
+  out[n++]=(uint8_t)((hi<<4)|lo); s+=2;
+ }
+ return (int)n;
+}
+extern "C" unsigned meizu21_wifi_status(char *out,unsigned cap){
+ if(!out||!cap)return 0;
+ struct nw_wifi_status st; memset(&st,0,sizeof st);
+ if(gMzaIf) nw_wifi_status_get(&st);
+ char shex[72]; mzaHexEnc(st.ssid,st.ssid_len<=32?st.ssid_len:32,shex,sizeof shex);
+ const int bss=gMzaIf?nw_wifi_bss_count():0;
+ const uint32_t seq=__atomic_load_n(&gVerifiedSeq,__ATOMIC_ACQUIRE);
+ const int n=snprintf(out,cap,"state=%u ctl=%u bss=%d seq=%u guard=%u power=%u freq=%u rssi=%d ssid_hex=%s",
+  (unsigned)st.state,gMzaCtlClient?1u:0u,bss,seq,gAutoJoinGuard?1u:0u,gPower?1u:0u,
+  (unsigned)st.freq_mhz,(int)st.signal_dbm,shex);
+ return n>0?(unsigned)n:0;
+}
+extern "C" unsigned meizu21_wifi_cmd(const char *cmd,char *out,unsigned cap,int allowExport){
+ if(!out||!cap)return 0;
+ if(!cmd||!cmd[0]||!strcmp(cmd,"status")) return meizu21_wifi_status(out,cap);
+ if(!strcmp(cmd,"export")){
+  if(!allowExport){snprintf(out,cap,"err=denied");return (unsigned)strlen(out);}
+  const uint32_t seq=__atomic_load_n(&gVerifiedSeq,__ATOMIC_ACQUIRE);
+  if(!seq||!gVerifiedJoin.valid||!gVerifiedJoin.ssidLen){snprintf(out,cap,"seq=0");return (unsigned)strlen(out);}
+  char shex[72],phex[140];
+  mzaHexEnc(gVerifiedJoin.ssid,gVerifiedJoin.ssidLen<=32?gVerifiedJoin.ssidLen:32,shex,sizeof shex);
+  mzaHexEnc((const uint8_t*)gVerifiedJoin.pass,gVerifiedJoin.passLen<=64?gVerifiedJoin.passLen:64,phex,sizeof phex);
+  snprintf(out,cap,"seq=%u ssid_hex=%s pass_hex=%s",seq,shex,phex);
+  bzero(phex,sizeof phex);
+  return (unsigned)strlen(out);
+ }
+ if(!strcmp(cmd,"scan")){
+  if(!gMzaIf){snprintf(out,cap,"count=0 list=");return (unsigned)strlen(out);}
+  const int total=nw_wifi_bss_count();
+  unsigned pos=(unsigned)snprintf(out,cap,"count=%d list=",total);
+  struct {uint8_t ssid[32]; uint8_t len; int16_t rssi; uint16_t freq;} seen[16];
+  unsigned nseen=0;
+  for(int i=0;i<total;i++){
+   struct nw_bss_info b; if(nw_wifi_bss_get(i,&b))continue;
+   if(!b.ssid_len||b.ssid_len>32)continue;
+   bool empty=true; for(unsigned k=0;k<b.ssid_len;k++)if(b.ssid[k])empty=false;
+   if(empty)continue;
+   int dup=-1;
+   for(unsigned j=0;j<nseen;j++)if(seen[j].len==b.ssid_len&&!memcmp(seen[j].ssid,b.ssid,b.ssid_len)){dup=(int)j;break;}
+   if(dup>=0){if(b.signal_dbm>seen[dup].rssi){seen[dup].rssi=b.signal_dbm;seen[dup].freq=b.freq_mhz;}continue;}
+   if(nseen<16){memcpy(seen[nseen].ssid,b.ssid,b.ssid_len);seen[nseen].len=b.ssid_len;seen[nseen].rssi=b.signal_dbm;seen[nseen].freq=b.freq_mhz;nseen++;}
+   else{
+    unsigned wi=0; for(unsigned j=1;j<16;j++)if(seen[j].rssi<seen[wi].rssi)wi=j;
+    if(b.signal_dbm>seen[wi].rssi){memcpy(seen[wi].ssid,b.ssid,b.ssid_len);seen[wi].len=b.ssid_len;seen[wi].rssi=b.signal_dbm;seen[wi].freq=b.freq_mhz;}
+   }
+  }
+  for(unsigned i=0;i<nseen&&pos+84<cap;i++){
+   char shex[72]; mzaHexEnc(seen[i].ssid,seen[i].len,shex,sizeof shex);
+   int w=snprintf(out+pos,cap-pos,"%s%s:%d:%u",i?",":"",shex,(int)seen[i].rssi,(unsigned)seen[i].freq);
+   if(w>0)pos+=(unsigned)w;
+  }
+  return pos;
+ }
+ if(!strcmp(cmd,"leave")){
+  gMzaLeave=1; snprintf(out,cap,"ok=1 action=leave"); return (unsigned)strlen(out);
+ }
+ if(!strncmp(cmd,"guard ",6)){
+  gAutoJoinGuard=(cmd[6]=='1'); return meizu21_wifi_status(out,cap);
+ }
+ if(!strncmp(cmd,"join_hex ",9)){
+  if(!allowExport){snprintf(out,cap,"err=denied");return (unsigned)strlen(out);}
+  if(!gMzaCtlClient){snprintf(out,cap,"err=no_supplicant");return (unsigned)strlen(out);}
+  const char *p=cmd+9; while(*p==' ')p++;
+  const char *sp=p; while(*sp&&*sp!=' ')sp++;
+  uint8_t sbuf[33],pbuf[65]; memset(sbuf,0,sizeof sbuf); memset(pbuf,0,sizeof pbuf);
+  int sl=mzaHexDec(p,sbuf,32);
+  if(sl<=0){snprintf(out,cap,"err=bad_ssid");return (unsigned)strlen(out);}
+  int pl=0;
+  if(*sp==' '){while(*sp==' ')sp++; pl=mzaHexDec(sp,pbuf,64); if(pl<0){bzero(pbuf,sizeof pbuf);snprintf(out,cap,"err=bad_pass");return (unsigned)strlen(out);}}
+  memset(gMzaJoinSsid,0,sizeof gMzaJoinSsid);memset(gMzaJoinPass,0,sizeof gMzaJoinPass);
+  memcpy(gMzaJoinSsid,sbuf,(unsigned)sl);gMzaJoinSsidLen=(uint32_t)sl;
+  if(pl>0)memcpy(gMzaJoinPass,pbuf,(unsigned)pl);gMzaJoinPassLen=(uint32_t)pl;
+  bzero(pbuf,sizeof pbuf);
+  gMzaJoinAuto=1; gMzaJoinPending=1;
+  snprintf(out,cap,"ok=1 action=join ssidLen=%d keyLen=%d",sl,pl);
+  return (unsigned)strlen(out);
+ }
+ snprintf(out,cap,"err=unknown_cmd"); return (unsigned)strlen(out);
 }

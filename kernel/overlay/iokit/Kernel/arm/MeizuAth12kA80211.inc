@@ -75,6 +75,9 @@ static_assert(sizeof(link_event) == 32, "link event layout");
 
 struct LastJoin{bool valid;uint8_t ssid[32];uint32_t ssidLen;uint8_t bssid[6];bool hasBssid;char pass[65];uint32_t passLen;};
 static LastJoin gLast, gKeep;   // D398: gKeep is the last join of this boot, RAM only, for the serial rejoin command
+static LastJoin gVerifiedJoin;  // Stage 12t: last join that completed NW_RES_OK (ready for persistent daemon save)
+static volatile uint32_t gVerifiedSeq; // Stage 12t: monotonically bumped on every NW_RES_OK with valid gKeep
+static volatile bool gAutoJoinGuard;   // Stage 12t: ignore unsolicited wifid kDisassociate/kDeauth on boot auto-join
 static bool gPower=true,gLinkSuppressed,gKeepJoin,gKeyed,gUserJoin,gAssocModern,gJoinPending;
 static int gAssocResult=kAssocPending;
 static unsigned gScanCursor,gScanning;
@@ -161,6 +164,11 @@ void on_connect_done(int result) {
   mzaPostLink(result == NW_RES_OK);
   if (pending) post_association_result();
   if (result == NW_RES_OK) {
+    if (gKeep.valid && gKeep.ssidLen > 0 && gKeep.ssidLen <= 32) {
+      gVerifiedJoin = gKeep;
+      const uint32_t seq = __atomic_add_fetch(&gVerifiedSeq, 1u, __ATOMIC_RELEASE);
+      log(6, "wifi-net: Stage12t verified join #%u ready for save (ssidLen=%u, keyLen=%u)", seq, gVerifiedJoin.ssidLen, gVerifiedJoin.passLen);
+    }
     post_event(kEvSsidChanged, nullptr, 0); post_event(kEvBssidChanged, nullptr, 0);
     nw_wifi_status st; nw_wifi_status_get(&st);
     link_event ev; memset(&ev, 0, sizeof ev); ev.rssi = st.signal_dbm; ev.noise = static_cast<uint16_t>(-95); ev.snr = st.signal_dbm > -95 ? st.signal_dbm + 95 : 0;
@@ -288,7 +296,7 @@ int apple80211_inner(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower);  post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) { gAutoJoinGuard = false; disconnect_user(); } nw_wifi_power(gPower);  post_event(kEvPowerChanged, nullptr, 0); return 0; }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
@@ -345,6 +353,7 @@ int apple80211_inner(bool set, apple80211req &rq) {
       if (hasKey && a.key_cipher == 6 && a.key_length == 32) { static const char hex[] = "0123456789abcdef"; for (int i = 0; i < 32; i++) { pass[2 * i] = hex[a.key[i] >> 4]; pass[2 * i + 1] = hex[a.key[i] & 15]; } keyLength = 64; }
       gDirLen = 0;
       gAssocResult = kAssocPending; gAssocModern = rq.req_len == sizeof(assoc_request27);
+      gAutoJoinGuard = false;
       gUserJoin = true; gLinkSuppressed = false;
       __atomic_store_n(&gJoinPending, true, __ATOMIC_RELEASE);
       log(6, "wifi-net: join: layout %u, ssid length %u, bssid given %d, key length %u cipher %u", rq.req_len, a.ssid_length, hasBssid, a.key_length, a.key_cipher);
@@ -357,7 +366,13 @@ int apple80211_inner(bool set, apple80211req &rq) {
       else { gAssocResult = kAssocFailed; __atomic_store_n(&gJoinPending, false, __ATOMIC_RELEASE); }
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       return r ? EINVAL : 0; }
-    case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); memset(&gLast, 0, sizeof gLast); disconnect_user(); return 0;
+    case kDisassociate: case kDeauth:
+      if (gAutoJoinGuard) {
+        static unsigned guardHits;
+        if (++guardHits <= 8 || guardHits % 32 == 0) log(6, "wifi-net: Stage12t auto-join guard ignored wifid disconnect (%u)", guardHits);
+        return 0;
+      }
+      log(6, "wifi-net: leave"); memset(&gLast, 0, sizeof gLast); disconnect_user(); return 0;
     case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
     default: return 0;   // an unknown setting is acknowledged and ignored

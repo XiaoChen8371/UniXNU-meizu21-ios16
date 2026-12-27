@@ -4556,7 +4556,7 @@ diff -u a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 diff -u a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 --- a/osfmk/console/video_console.c
 +++ b/osfmk/console/video_console.c
-@@ -117,6 +117,63 @@
+@@ -117,6 +117,52 @@
  
  struct vc_info vinfo;
  
@@ -4593,40 +4593,153 @@ diff -u a/osfmk/console/video_console.c b/osfmk/console/video_console.c
 +}
 +/* D440: the splash for 1.5 s with the boot text held back from the screen, then a black screen and the text goes on.
 + * A panic is still shown (serial_console.c). */
++static void meizu_bar_advance(uint32_t add_chars);
++
 +void meizu_splash_hold(void);
 +void
 +meizu_splash_hold(void)
 +{
-+	extern volatile int meizu21_splash_holding;
-+	int release = 0;
-+	if (!PE_parse_boot_argn("meizu_release", &release, sizeof(release)) || release != 1 || !vinfo.v_baseaddr || vinfo.v_depth != 32) {
-+		return;
++	extern int meizu21_console_muted;
++	if (!meizu21_console_muted && !panic_active()) {
++		meizu_bar_advance(15000u);
 +	}
-+	meizu21_splash_holding = 1;
-+	delay(20000);   /* a line already being drawn on another core ends first */
-+	meizu_splash();
-+	IOSleep(1500);
-+	for (unsigned y = 0; y < vinfo.v_height; y++) {
-+		volatile uint32_t *row = (volatile uint32_t *)(vinfo.v_baseaddr + (uintptr_t)y * vinfo.v_rowbytes);
-+		for (unsigned x = 0; x < vinfo.v_width; x++) {
-+			row[x] = 0xff000000u;
-+		}
-+	}
-+	__asm__ volatile ("dsb sy" ::: "memory");
-+	meizu21_splash_holding = 0;
 +}
 +#endif
 +
  void noroot_icon_test(void);
  
  
-@@ -1230,6 +1287,10 @@
+@@ -337,6 +383,98 @@
+ 	gc_ops.clear_screen(xx, yy, top, bottom, which);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#define MEIZU_BAR_BG     0xff070a12u
++#define MEIZU_BAR_TRACK  0xff1c2638u
++#define MEIZU_BAR_FILL   0xff52a8ffu
++#define MEIZU_BAR_W      480u
++#define MEIZU_BAR_H      8u
++#define MEIZU_BAR_MIN_PX 16u
++
++static volatile uint32_t meizu_bar_chars = 0;
++static uint32_t meizu_bar_drawn_px = 0;
++static int meizu_bar_inited = 0;
++
++static void
++meizu_bar_ensure_bg_locked(void)
++{
++	if (!vinfo.v_baseaddr || vinfo.v_depth != 32 ||
++	    vinfo.v_width < MEIZU_BAR_W || vinfo.v_height < MEIZU_BAR_H ||
++	    vinfo.v_rowbytes < vinfo.v_width * 4) {
++		return;
++	}
++	const unsigned left = (unsigned)(vinfo.v_width - MEIZU_BAR_W) / 2;
++	const unsigned top = (unsigned)(vinfo.v_height - MEIZU_BAR_H) / 2;
++
++	if (!meizu_bar_inited) {
++		uint32_t p0 = *(volatile uint32_t *)(vinfo.v_baseaddr +
++		    (uintptr_t)top * vinfo.v_rowbytes + (uintptr_t)left * 4);
++		if (p0 != MEIZU_BAR_TRACK && p0 != MEIZU_BAR_FILL) {
++			for (unsigned y = 0; y < vinfo.v_height; y++) {
++				volatile uint32_t *row = (volatile uint32_t *)(vinfo.v_baseaddr +
++				    (uintptr_t)y * vinfo.v_rowbytes);
++				for (unsigned x = 0; x < vinfo.v_width; x++) {
++					row[x] = MEIZU_BAR_BG;
++				}
++			}
++			for (unsigned dy = 0; dy < MEIZU_BAR_H; dy++) {
++				volatile uint32_t *row = (volatile uint32_t *)(vinfo.v_baseaddr +
++				    (uintptr_t)(top + dy) * vinfo.v_rowbytes + (uintptr_t)left * 4);
++				for (unsigned dx = 0; dx < MEIZU_BAR_W; dx++) {
++					row[dx] = MEIZU_BAR_TRACK;
++				}
++			}
++		}
++		for (unsigned dy = 0; dy < MEIZU_BAR_H; dy++) {
++			volatile uint32_t *row = (volatile uint32_t *)(vinfo.v_baseaddr +
++			    (uintptr_t)(top + dy) * vinfo.v_rowbytes + (uintptr_t)left * 4);
++			for (unsigned dx = 0; dx < MEIZU_BAR_MIN_PX; dx++) {
++				row[dx] = MEIZU_BAR_FILL;
++			}
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		meizu_bar_drawn_px = MEIZU_BAR_MIN_PX;
++		meizu_bar_inited = 1;
++	}
++}
++
++static void
++meizu_bar_advance(uint32_t add_chars)
++{
++	uint32_t total = __atomic_add_fetch(&meizu_bar_chars, add_chars, __ATOMIC_RELAXED);
++	uint32_t target = (uint32_t)(((uint64_t)total * MEIZU_BAR_W) / ((uint64_t)total + 30000ULL));
++	if (target < MEIZU_BAR_MIN_PX) {
++		target = MEIZU_BAR_MIN_PX;
++	} else if (target > MEIZU_BAR_W) {
++		target = MEIZU_BAR_W;
++	}
++	if (meizu_bar_inited && target <= meizu_bar_drawn_px) {
++		return;
++	}
++	if (!vinfo.v_baseaddr || vinfo.v_depth != 32 ||
++	    vinfo.v_width < MEIZU_BAR_W || vinfo.v_height < MEIZU_BAR_H ||
++	    vinfo.v_rowbytes < vinfo.v_width * 4) {
++		return;
++	}
++	VCPUTC_LOCK_LOCK();
++	meizu_bar_ensure_bg_locked();
++	if (target > meizu_bar_drawn_px) {
++		const unsigned left = (unsigned)(vinfo.v_width - MEIZU_BAR_W) / 2;
++		const unsigned top = (unsigned)(vinfo.v_height - MEIZU_BAR_H) / 2;
++		for (unsigned dy = 0; dy < MEIZU_BAR_H; dy++) {
++			volatile uint32_t *row = (volatile uint32_t *)(vinfo.v_baseaddr +
++			    (uintptr_t)(top + dy) * vinfo.v_rowbytes + (uintptr_t)left * 4);
++			for (unsigned dx = meizu_bar_drawn_px; dx < target; dx++) {
++				row[dx] = MEIZU_BAR_FILL;
++			}
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		meizu_bar_drawn_px = target;
++	}
++	VCPUTC_LOCK_UNLOCK();
++}
++#endif
++
+ static void
+ gc_enable( boolean_t enable )
+ {
+@@ -437,8 +575,20 @@
+ 
+ 		VCPUTC_LOCK_UNLOCK();
+ 
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++		extern int meizu21_console_muted;
++		if (!meizu21_console_muted && !panic_active()) {
++			VCPUTC_LOCK_LOCK();
++			meizu_bar_ensure_bg_locked();
++			VCPUTC_LOCK_UNLOCK();
++		} else {
++			gc_ops.clear_screen(gc_x, gc_y, 0, vinfo.v_rows, 2);
++			gc_ops.show_cursor(gc_x, gc_y);
++		}
++#else
+ 		gc_ops.clear_screen(gc_x, gc_y, 0, vinfo.v_rows, 2);
+ 		gc_ops.show_cursor(gc_x, gc_y);
++#endif
+ 
+ 		gc_ops.enable(TRUE);
+ 		gc_enabled           = TRUE;
+@@ -1230,6 +1380,14 @@
  void
  vcputc_options(char c, __unused bool poll)
  {
 +#if defined(ARM64_BOARD_CONFIG_SWEET)
 +	extern int meizu21_console_muted;
 +	if (meizu21_console_muted && !panic_active()) return;
++	if (!panic_active()) {
++		meizu_bar_advance(1u);
++		return;
++	}
 +#endif
  	if (gc_initialized && gc_enabled) {
  		VCPUTC_LOCK_LOCK();

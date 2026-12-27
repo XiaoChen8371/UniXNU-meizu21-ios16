@@ -108,6 +108,19 @@ index 7ba8541..a1a6a93 100644
    if (r) goto fail;
    pci_started = true; nw_wifi_stats.stage = 2; return 0;
  fail:
+diff --git a/tools/fetch-sources.py b/tools/fetch-sources.py
+index d3ee17f..b51d4e7 100644
+--- a/tools/fetch-sources.py
++++ b/tools/fetch-sources.py
+@@ -37,7 +37,7 @@ def resolve(name, source, check_only):
+     if missing and check_only:
+         raise SystemExit(f"{name}: missing sparse paths: {', '.join(missing)}; run tools/fetch-sources.sh")
+     if not check_only:
+-        subprocess.run(["git", "-C", str(directory), "sparse-checkout", "add", *source["paths"]], check=True)
++        subprocess.run(["git", "-C", str(directory), "sparse-checkout", "set", "--no-cone", *source["paths"]], check=True)
+     hashes = {path: hashlib.sha256((directory / path).read_bytes()).hexdigest()
+               for path in source["required"]}
+     return {"revision": revision, "files_sha256": hashes}
 diff --git a/tools/prepare.sh b/tools/prepare.sh
 index 8ecc1da..a377c85 100644
 --- a/tools/prepare.sh

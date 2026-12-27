@@ -616,6 +616,8 @@ static int nativeRootSynchronize(void *) {
 #include "Meizu21TouchProbe.inc"
 #include "Meizu21TouchDriver.inc"
 #include "MeizuHaptic.inc"
+#include "MeizuAicyRing.inc"
+#include "MeizuMBack.inc"
 #include "MeizuAmp.inc"
 #include "Meizu21Usb.inc"
 /* D379: the USB log port starts at touch registration, so a failure before root attach still reaches the host serial port. */
@@ -708,6 +710,8 @@ extern "C" void meizu21_ufs_root_attach(void) {
   meizu21UsbStart(); /* USB log serial port (meizu21_usb=1); no-op without the argument */
   meizu21AmpStart(); /* D302: CS35L43 amplifier probe over GPIO I2C */
   meizu21HapticStart(); /* ICS RT6010 haptic chip over GPIO I2C (meizu21_haptic=1: init and one buzz, =2: init only); no-op without the argument */
+  meizu21AicyRingStart(); /* AW20072 16-LED Aicy Ring on GPIO78/79, RST GPIO100 */
+  meizu21MBackStart();    /* CS_PRESS M68 hardware mBack -> physical Home key + mEngine haptic */
   meizu21FwProbeStart(); /* battery/charger: modem_a firmware check, ADSP start, PMIC GLINK (meizu21_battery_probe=2..4); no-op without that argument */
   meizu_splash_hold(); /* D440: the splash for 1.5 s, then the boot goes on */
   IOLog("MEIZU21 ROOT: md0 is native UFS LUN0 [%u,%u), bytes=%llu; no RAM root backing\n",

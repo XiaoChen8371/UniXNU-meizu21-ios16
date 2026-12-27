@@ -582,9 +582,22 @@ static uint32_t gOffTouchMask;static unsigned gOffTouches,gTapWakes;
  * earlier put such a finger into gOffTouchMask on its first move in the dark and swallowed its release, so iOS held it down for ever
  * and ignored every later touch ("ignoring touch event (<nil>) prevHadTouches:YES nowHasTouches:YES"). */
 static uint32_t gSentTouchMask;static unsigned gKeptTouches;
+extern "C" {
+volatile uint64_t meizu21_mback_touch_ms;
+volatile int32_t meizu21_mback_touch_x;
+volatile int32_t meizu21_mback_touch_y;
+volatile uint32_t meizu21_mback_touch_down;
+}
 extern "C" void
 sweet_hid_touch(int finger, int down, int x, int y)
 {
+	{
+		uint64_t tns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &tns);
+		__atomic_store_n(&meizu21_mback_touch_x, x, __ATOMIC_RELAXED);
+		__atomic_store_n(&meizu21_mback_touch_y, y, __ATOMIC_RELAXED);
+		__atomic_store_n(&meizu21_mback_touch_down, down ? 1u : 0u, __ATOMIC_RELAXED);
+		__atomic_store_n(&meizu21_mback_touch_ms, tns / 1000000ULL, __ATOMIC_RELEASE);
+	}
 	if (finger >= 0 && finger < 32) {
 		const uint32_t bit = 1u << finger;
 		const bool off = __atomic_load_n(&meizu21_display_off, __ATOMIC_ACQUIRE);

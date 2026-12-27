@@ -231,6 +231,51 @@ static uint32_t apCtl(uint8_t a,unsigned k,uint32_t alg,uint32_t off){
   for(unsigned i=0;i<apNAlg[k];i++)if(apAlgs[k][i].id==alg){uint32_t v=0xdeadbeef;(void)apRead32(a,0x02800000+(apAlgs[k][i].xm+off)*4,&v);return v;}
   return 0xffffffff;
 }
+
+static MeizuAmpCalibration apFactoryCalibration;
+static bool apHaveFactoryCalibration;
+static bool apCalibrationReported[2];
+
+static void apReportCalibration(uint8_t a) {
+    const unsigned channel = a & 1;
+    if (!apHaveFactoryCalibration || apCalibrationReported[channel])
+        return;
+    // CAL_R_SEL in the bundled CS35L43 firmware's protection algorithm.
+    for (unsigned i = 0; i < apNAlg[channel]; ++i) {
+        const auto &algorithm = apAlgs[channel][i];
+        if (algorithm.id != 0x5f210 || algorithm.xm != 0xb6a)
+            continue;
+        const uint32_t reg = 0x02800000 + (algorithm.xm + 0x193) * 4;
+        uint32_t active = 0;
+        if (apRead32(a, reg, &active))
+            return;
+        const uint32_t factory = channel ? apFactoryCalibration.speaker : apFactoryCalibration.receiver;
+        IOLog("MEIZU AMP CAL %02x: active coefficient %s factory record\n", a,
+              (active & 0xffffff) == factory ? "matches" : "differs from");
+        apCalibrationReported[channel] = true;
+        return;
+    }
+    IOLog("MEIZU AMP CAL %02x: unrecognized DSP layout\n", a);
+    apCalibrationReported[channel] = true;
+}
+
+static void apApplyCalibration(uint8_t a) {
+    if (!apHaveFactoryCalibration)
+        return;
+    const unsigned channel = a & 1;
+    for (unsigned i = 0; i < apNAlg[channel]; ++i) {
+        const auto &algorithm = apAlgs[channel][i];
+        if (algorithm.id != 0x5f210 || algorithm.xm != 0xb6a)
+            continue;
+        const uint32_t reg = 0x02800000 + (algorithm.xm + 0x193) * 4;
+        const uint32_t factory = channel ? apFactoryCalibration.speaker : apFactoryCalibration.receiver;
+        const int err = apWrite32(a, reg, factory);
+        IOLog("MEIZU AMP CAL %02x: applied factory record (err %d)\n", a, err);
+        return;
+    }
+    IOLog("MEIZU AMP CAL %02x: apply skipped (unrecognized DSP layout)\n", a);
+}
+
 static void apFwLook(uint8_t a,const char *when){
   const unsigned k=a&1;
   const uint32_t hs=apCtl(a,k,0x1820d6,0),hb=apCtl(a,k,0x1820d6,1),en=apCtl(a,k,0x5f212,0),ck=apCtl(a,k,0x5f212,0xa),as=apCtl(a,k,0x5f212,0xb),
@@ -309,6 +354,7 @@ static int apFwOne(uint8_t a,unsigned k,const uint8_t *bin,uint32_t binsz,const 
   if(!e)e=apReadAlgs(a,k);
   if(!e)e=apLoadBin(a,k,bin,binsz,&nb,&miss);
   if(!e)e=apLoadBin(a,k,delta,dsz,&nb2,&miss);
+  if(!e)apApplyCalibration(a);
   if(!e){                                                                // cs_dsp_halo_configure_mpu, lock_regions 0xFFFFFFFF
     e=apWrite32(a,0x02BC3140,0x5555);if(!e)e=apWrite32(a,0x02BC3140,0xAAAA);
     for(unsigned j=0;!e && j<4;j++){
@@ -333,7 +379,8 @@ static int apFwOne(uint8_t a,unsigned k,const uint8_t *bin,uint32_t binsz,const 
   for(unsigned i=0;!e && i<100;i++){apWait(3);if(apRead32(a,(apMbBase+0x04),&sts))continue;sts&=0xffffff;if(sts<=2){run=0;break;}}
   int ri=0;uint32_t rsts=0;
   int pz=0;uint32_t psts=0;
-  if(!e && !run){apQueue(a,"after start",true);apWakeup(a,"after start");ri=apOpB(a,0x13000,0x02000003,50);if(!ri)pz=apOpB(a,0x13000,0x0B000002,50);}   // Android: PREVENT_AUTO_HIBERNATE, then AUDIO_PAUSE
+  if(!e && !run){apQueue(a,"after start",true);apWakeup(a,"after start");ri=apOpB(a,0x13000,0x02000003,50);if(!ri)pz=apOpB(a,0x13000,0x0B000002,50);apApplyCalibration(a);}   // Android: PREVENT_AUTO_HIBERNATE, then AUDIO_PAUSE
+  if(!e)(void)apUpdate(a,0x2C04,0x10000,0); // stock cs35l43_dsp_preload_ev: clear PLL_FORCE_EN after preload
   if(!e){apFwLook(a,ri?"reinit failed":pz?"pause failed":"paused");}
   if(!e && !run && (ri||pz))apMailDiscover(a);
   if(!e && !run)apFwState[k]=1;
@@ -345,6 +392,12 @@ static int apFwOne(uint8_t a,unsigned k,const uint8_t *bin,uint32_t binsz,const 
 // at boot, once: RCV (0x40) and SPK (0x41) with their own tunings and the music delta (mixer_paths: "speaker" -> rcv_prot + spk_prot, Delta Select music)
 extern "C" int meizu21_amp_fw_boot(void){
   if(!apMapPins())return -100;
+  int calibrationDiagnostic = 1;
+  (void)PE_parse_boot_argn("meizu21_amp_cal_diag", &calibrationDiagnostic, sizeof(calibrationDiagnostic));
+  if (calibrationDiagnostic == 1) {
+      apHaveFactoryCalibration = meizu21ReadAmpCalibration(apFactoryCalibration);
+      IOLog("MEIZU AMP CAL: factory record %s\n", apHaveFactoryCalibration ? "validated" : "unavailable");
+  }
   apRelease(AP_SDA);apRelease(AP_SCL);
   apWr(ap.pin[AP_RST],4,apRd(ap.pin[AP_RST],4)&~2u);apWr(ap.pin[AP_RST],0,ap.run[AP_RST]);apWait(5);
   apWr(ap.pin[AP_RST],4,apRd(ap.pin[AP_RST],4)|2u);apWait(10);ap.resetDone=true;apInited[0]=apInited[1]=false;
@@ -405,7 +458,14 @@ static int apPlayDsp(uint8_t a,bool on,uint32_t *o){
     static const uint32_t rx[6]={0x08,0x09,0x29,0x19,0x18,0x28};   // ASPRX1, ASPRX2, then Android's cs35l43_dsp_init: VBSTMON, IMON, VMON, VPMON
     for(unsigned i=0;!e && i<6;i++)e=apWrite32(a,0x4C40+4*i,rx[i]);
     if(!e)e=apWrite32(a,0x4800,0x30000);                   // ASP RX1 + RX2
-    if(!e)e=apWrite32(a,0x6000,0x8000);                    // digital volume 0 dB, PCM high-pass on
+    if(!e){
+      uint32_t p6000=0,p6004=0,p6808=0,p201c=0;
+      (void)apRead32(a,0x6000,&p6000);(void)apRead32(a,0x6004,&p6004);
+      (void)apRead32(a,0x6808,&p6808);(void)apRead32(a,0x201C,&p201c);
+      IOLog("MEIZU AMP PRE %02x: 6000=%08x 6004=%08x 6808=%08x 201c=%08x\n",a,p6000,p6004,p6808,p201c);
+    }
+    if(!e)e=apUpdate(a,0x6000,0x3FFF,0);   // stock Flyme: Digital PCM Volume=817 (0 dB), Soft Ramp=Off; preserve bit 15 reset default
+    if(!e)e=apUpdate(a,0x6808,0x3FFF,0x3F75); // stock Flyme mixer_paths: Noise Gate=16245 (0x3F75)
     if(!e)e=apWrite32(a,0x2024,0);                         // unmute
     if(!e)e=apUpdate(a,0x2018,0x3330,0x3320);              // D368: VMON, IMON, VPMON (bit 8), VBSTMON (bit 9), boost
     if(!e){uint32_t p2=0;(void)apRead32(a,0x2018,&p2);IOLog("MEIZU AMP PWR2 %02x: %08x (monitors VPMON/VBSTMON on)\n",a,p2);}
@@ -414,6 +474,8 @@ static int apPlayDsp(uint8_t a,bool on,uint32_t *o){
     apQueue(a,"stream",true);
     if(!e && (v&8)){int q=apOp(a,0x02000003,20);if(!q)q=apOp(a,0x0B000001,20);IOLog("MEIZU AMP FW %02x opcodes -> %d\n",a,q);}
     if(!e){unsigned w=0;for(;w<40 && apCtl(a,a&1,0x5f212,0xa)==0;w++)apWait(5);IOLog("MEIZU AMP FW %02x clock-ok after %u ms: %x\n",a,w*5,apCtl(a,a&1,0x5f212,0xa));}
+    if(!e)apApplyCalibration(a);
+    if(!e)apCtlW(a,a&1,0x5f224,0x24,1);   // stock cs35l43_dsp_audio_ev: ALLOW_ACT_BOOT = 1
     if(!e && (v&2)){rs=apCspl(a,&st0,&st);apFwLook(a,rs?"command (before GLOBAL_EN) refused":"command (before GLOBAL_EN) taken");}
     if(!e){for(unsigned i=0;i<3;i++)(void)apWrite32(a,0x10010+4*i,0xFFFFFFFFu);(void)apWrite32(a,0x2034,0);(void)apUpdate(a,0x2034,0x7E,0x7E);(void)apUpdate(a,0x2034,0x7E,0);}   // clear flags, release cycle
     if(!e)apKey(a,0x000F1AA0);
@@ -425,7 +487,7 @@ static int apPlayDsp(uint8_t a,bool on,uint32_t *o){
     if(meizu21_amp_bypass){rs=-90;IOLog("MEIZU AMP %02x: D429 amp bypass asked: DAC from ASP RX1, low gain\n",a);}
     const unsigned k=a&1;if(!rs)apFwState[k]=0;
     if(!e)e=apWrite32(a,0x4C00,rs?0x08:0x36);              // D366: DAC_PCM1 source: DSP1TX1 is 0x36 on this chip (Android tx_input_values, and the reset default), 0x32 is not a source; ASPRX1 when bypassed
-    if(!e){uint32_t vp=(5u<<21)|(3u<<19)|6u;(void)apUpdate(a,0x6404,0xFFFFFF,vp);(void)apUpdate(a,0x201c,0x1000,0x1000);}   // D367: VPBR (battery brown-out limiter) as in the device tree
+    if(!e){uint32_t vp=(5u<<21)|(3u<<19)|6u;(void)apUpdate(a,0x6404,0xFFFFFF,vp);(void)apUpdate(a,0x201c,0x00101000,0x00101000);} // stock Flyme: VPBR (bit 12) + DRE Switch=1 (bit 20)
     if(!e)e=apUpdate(a,0x6C04,0x3E0,(rs?3u:17u)<<5);       // D367: PCM gain 17 (17.5 dB) as Android with the protection (D366 cleared the short flag that tripped D365), 3 without it
     if(!e)e=apUpdate(a,0x2018,1,1);                        // AMP_EN
     if(!e && !rs){                                          // D367: a gain that trips the short flag drops back to 8 and retries
@@ -446,6 +508,24 @@ static int apPlayDsp(uint8_t a,bool on,uint32_t *o){
         (void)apWrite32(a,0x10010,s1);(void)apWrite32(a,0x2034,0);(void)apUpdate(a,0x2034,0x7E,0x7E);(void)apUpdate(a,0x2034,0x7E,0);
       }
       if(s1&0x80000000u){rs=-70;IOLog("MEIZU AMP SAFE %02x: the amplifier stays in safe mode (short flag), this stream falls back\n",a);}
+    }
+    if(!e && !rs){
+      apReportCalibration(a);
+      uint32_t r201c=0,r3804=0,r6000=0,r6808=0,r6c04=0;
+      (void)apRead32(a,0x201C,&r201c);(void)apRead32(a,0x3804,&r3804);
+      (void)apRead32(a,0x6000,&r6000);(void)apRead32(a,0x6808,&r6808);
+      (void)apRead32(a,0x6C04,&r6c04);
+      IOLog("MEIZU AMP REG %02x: 201c=%08x 3804=%08x 6000=%08x 6808=%08x 6c04=%08x\n",a,r201c,r3804,r6000,r6808,r6c04);
+      {
+        const unsigned kk = a & 1;
+        IOLog("MEIZU AMP DSP %02x: chbal=%x peq=%x act=%x ie=%x vsub=%x bass=%x sao=%x prot=%x | mips=%x inv=%x allow=%x actcnt=%x\n",
+              a,
+              apCtl(a,kk,0x5f20e,0x01), apCtl(a,kk,0x5f213,0x00), apCtl(a,kk,0x5f215,0x92),
+              apCtl(a,kk,0x5f217,0x2a), apCtl(a,kk,0x5f219,0x7d), apCtl(a,kk,0x5f220,0x00),
+              apCtl(a,kk,0x5f227,0x00), apCtl(a,kk,0x5f210,0x00),
+              apCtl(a,kk,0x5f224,0x22), apCtl(a,kk,0x5f224,0x23),
+              apCtl(a,kk,0x5f224,0x24), apCtl(a,kk,0x5f224,0x25));
+      }
     }
     if(o){o[0]=(uint32_t)rs;o[1]=st;o[4]=st0;(void)apRead32(a,0x10010,&o[2]);(void)apRead32(a,0x10014,&o[3]);}
   }else{

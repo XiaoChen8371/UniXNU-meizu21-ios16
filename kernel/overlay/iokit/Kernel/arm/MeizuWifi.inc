@@ -187,6 +187,18 @@ extern "C" int meizu21_rpmh_rails(const char *const *names,const uint32_t *mv,un
   if(t)return t;IOSleep(2);}
  return 0;
 }
+extern "C" int meizu21_rpmh_enable_only(const char *name,char *why,unsigned cap){
+ volatile uint32_t *db=mzwMap(0x81c60000ULL,0x20000);if(!gMzwRsc)gMzwRsc=mzwMap(0x17a20000ULL,0x10000);
+ if(!db||!gMzwRsc){snprintf(why,cap,"map failed");return -1;}
+ const QcomRscLayout L=qcom_rsc_layout(mzwRd(gMzwRsc,0));
+ Meizu21CmdDb r={mzwCmdWord,(void*)db,0x20000u,0,0};
+ QcomRpmhResource res={};const int e=meizu21_cmd_find(&r,name,&res);
+ if(e){snprintf(why,cap,"%s: not in cmd-db (%d)",name,e);return -2;}
+ const uint32_t a[1]={res.address+4},v[1]={1};
+ const int tr=mzwTcsSend(L,a,v,1);
+ snprintf(why,cap,"%s@%x en %s",name,res.address,tr?"FAILED":"ok");
+ return tr;
+}
 /* ---- 2: refclk, GDSCs, clocks ---- */
 static bool mzwStepClocks(void){
  gMzwGcc=mzwMap(0x100000ULL,0x1f0000);gMzwTcsr=mzwMap(0x1ff1000ULL,0x1000);

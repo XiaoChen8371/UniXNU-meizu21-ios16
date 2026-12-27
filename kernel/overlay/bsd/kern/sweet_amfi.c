@@ -363,6 +363,60 @@ static int meizu_haptic SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_kern,OID_AUTO,meizu_haptic,CTLTYPE_INT|CTLFLAG_WR|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,0,0,meizu_haptic,"I","Vibration motor request");
 
+/* Stage 12q/12t: Aicy Ring, hardware mBack, and root-only Wi-Fi auto-save/auto-join sysctls */
+extern unsigned meizu21_ring_cmd(const char *cmd, char *out, unsigned cap);
+extern unsigned meizu21_ring_status(char *out, unsigned cap);
+extern unsigned meizu21_mback_cmd(const char *cmd, char *out, unsigned cap);
+extern unsigned meizu21_mback_status(char *out, unsigned cap);
+extern unsigned meizu21_wifi_cmd(const char *cmd, char *out, unsigned cap, int allowExport);
+extern unsigned meizu21_wifi_status(char *out, unsigned cap);
+static int meizu_ring_sysctl SYSCTL_HANDLER_ARGS {
+ char out[320]; out[0]=0;
+ if (req->newptr) {
+  char cmd[128]; size_t n = req->newlen; if (n >= sizeof(cmd)) n = sizeof(cmd) - 1;
+  int error = SYSCTL_IN(req, cmd, n); if (error) return error;
+  cmd[n] = 0; while (n > 0 && (cmd[n-1] == '\n' || cmd[n-1] == '\r' || cmd[n-1] == 0)) cmd[--n] = 0;
+  meizu21_ring_cmd(cmd, out, sizeof(out));
+ } else {
+  meizu21_ring_status(out, sizeof(out));
+ }
+ if (!req->oldptr && req->newptr) return 0;
+ return SYSCTL_OUT(req, out, strlen(out) + 1);
+}
+SYSCTL_PROC(_kern,OID_AUTO,meizu_ring,CTLTYPE_STRING|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,0,0,meizu_ring_sysctl,"A","Meizu 21 Aicy Ring LED control");
+static int meizu_mback_sysctl SYSCTL_HANDLER_ARGS {
+ char out[384]; out[0]=0;
+ if (req->newptr) {
+  char cmd[128]; size_t n = req->newlen; if (n >= sizeof(cmd)) n = sizeof(cmd) - 1;
+  int error = SYSCTL_IN(req, cmd, n); if (error) return error;
+  cmd[n] = 0; while (n > 0 && (cmd[n-1] == '\n' || cmd[n-1] == '\r' || cmd[n-1] == 0)) cmd[--n] = 0;
+  meizu21_mback_cmd(cmd, out, sizeof(out));
+ } else {
+  meizu21_mback_status(out, sizeof(out));
+ }
+ if (!req->oldptr && req->newptr) return 0;
+ return SYSCTL_OUT(req, out, strlen(out) + 1);
+}
+SYSCTL_PROC(_kern,OID_AUTO,meizu_mback,CTLTYPE_STRING|CTLFLAG_RW|CTLFLAG_ANYBODY|CTLFLAG_LOCKED,0,0,meizu_mback_sysctl,"A","Meizu 21 hardware mBack control");
+/* Root-only write (no CTLFLAG_ANYBODY): unprivileged apps cannot export or inject Wi-Fi credentials */
+static int meizu_wifi_sysctl SYSCTL_HANDLER_ARGS {
+ char out[1024]; out[0]=0;
+ if (req->newptr) {
+  char cmd[320]; size_t n = req->newlen; if (n >= sizeof(cmd)) n = sizeof(cmd) - 1;
+  int error = SYSCTL_IN(req, cmd, n); if (error) return error;
+  cmd[n] = 0; while (n > 0 && (cmd[n-1] == '\n' || cmd[n-1] == '\r' || cmd[n-1] == 0)) cmd[--n] = 0;
+  meizu21_wifi_cmd(cmd, out, sizeof(out), 1);
+  bzero(cmd, sizeof(cmd));
+ } else {
+  meizu21_wifi_status(out, sizeof(out));
+ }
+ if (!req->oldptr && req->newptr) { bzero(out, sizeof(out)); return 0; }
+ int rc = SYSCTL_OUT(req, out, strlen(out) + 1);
+ bzero(out, sizeof(out));
+ return rc;
+}
+SYSCTL_PROC(_kern,OID_AUTO,meizu_wifi,CTLTYPE_STRING|CTLFLAG_RW|CTLFLAG_LOCKED,0,0,meizu_wifi_sysctl,"A","Meizu 21 Wi-Fi auto-save and auto-join bridge");
+
 static uint64_t sweet_sandbox_seen;
 
 static int
@@ -398,6 +452,35 @@ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
  * or failed library insertion. Signature/page validation remains unchanged.
  */
 static int
+meizu21_user_app_path(const char *path)
+{
+	static const char *const prefixes[] = {
+		"/private/var/mobile/MeizuApps/",
+		"/var/mobile/MeizuApps/",
+		"/private/var/containers/Bundle/Application/",
+		"/var/containers/Bundle/Application/",
+	};
+	if (!path || path[0] != '/') return 0;
+	const char *component = path + 1;
+	for (;;) {
+		const char *end = component;
+		while (*end && *end != '/') ++end;
+		size_t n = (size_t)(end - component);
+		if (!n || (n == 1 && component[0] == '.') ||
+		    (n == 2 && component[0] == '.' && component[1] == '.')) return 0;
+		if (!*end) break;
+		component = end + 1;
+	}
+	size_t plen = strlen(path);
+	if (plen == 0 || path[plen - 1] == '/') return 0;
+	for (unsigned i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+		size_t n = strlen(prefixes[i]);
+		if (!strncmp(path, prefixes[i], n) && path[n]) return 1;
+	}
+	return 0;
+}
+
+static int
 sweet_amfi_syscall(struct proc *p, int call, user_addr_t arg)
 {
 	struct { uint64_t input; user_addr_t output; } request;
@@ -414,11 +497,22 @@ sweet_amfi_syscall(struct proc *p, int call, user_addr_t arg)
 	}
 	if (call != 0x5a) return ENOPOLICY;
 	if ((error = copyin(arg, &request, sizeof(request))) != 0) return error;
-	/* Simulator, restricted/encrypted and unknown input flags keep the old policy. */
-	if (request.input != 0 || proc_issetugid(p) || !csproc_get_platform_binary(p))
+	if (proc_issetugid(p))
 		return ENOPOLICY;
 	if (proc_pidpathinfo_internal(p, 0, path, sizeof(path), &ignored) != 0 ||
 	    memchr(path, '\0', sizeof(path)) == NULL) return ENOPOLICY;
+	if (meizu21_user_app_path(path)) {
+		error = copyout(&permissions, request.output, sizeof(permissions));
+		if (!error) {
+			char name[32];
+			proc_name(proc_pid(p), name, sizeof(name));
+			printf("MEIZU21 DYLD PATH: %s permissions=%llu (user app, in=0x%llx)\n", name, permissions, request.input);
+		}
+		return error;
+	}
+	/* Simulator, restricted/encrypted and unknown input flags keep the old policy. */
+	if (request.input != 0 || !csproc_get_platform_binary(p))
+		return ENOPOLICY;
 	/* Local development root: path variables only for the four UI jobs whose
 	 * bootstrap plists specify our image-bound compatibility library. */
 	PE_parse_boot_argn("meizu_ui_compat", &meizu_ui, sizeof(meizu_ui));

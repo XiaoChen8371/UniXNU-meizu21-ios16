@@ -1,6 +1,7 @@
 extern "C" unsigned meizu21_screen_off(void); /* D442 */
 #include <stdarg.h>
 extern "C" int sync_internal(void);   /* D432 */
+extern "C" unsigned meizu21_wifi_cmd(const char *cmd, char *out, unsigned cap, int allowExport);
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // USB log serial port for the Meizu 21 (boot argument meizu21_usb=1). A polled USB 2.0 high-speed CDC-ACM device on the Synopsys DWC3 core at
 // 0xa600000 (device mode, the bootloader left it powered, clocked and in device mode, stopped). The host (Windows 10+, Linux, macOS) sees a
@@ -355,6 +356,9 @@ extern "C" unsigned meizu21_power_row(unsigned i,char *out,unsigned cap);extern 
 static void usbCommand(const char *c){
   char r[200];
   if(!strcmp(c,"gpt")){usbText(meizu21_gpt_dump()?"> gpt: dumped to the log (log true to see it)\n":"> gpt: failed, see the log\n");return;}   /* D371: read-only GPT dump */
+  if(!strncmp(c,"ring",4) && (c[4]==0 || c[4]==' ')){char out[320];meizu21_ring_cmd(c[4]?c+5:"",out,sizeof out);usbText("> ring: ");usbText(out);usbText("\n");return;}
+  if(!strncmp(c,"mback",5) && (c[5]==0 || c[5]==' ')){char out[360];meizu21_mback_cmd(c[5]?c+6:"",out,sizeof out);usbText("> mback: ");usbText(out);usbText("\n");return;}
+  if(!strncmp(c,"wifiauto",8) && (c[8]==0 || c[8]==' ')){char out[512];meizu21_wifi_cmd(c[8]?c+9:"",out,sizeof out,0);usbText("> wifiauto: ");usbText(out);usbText("\n");return;}
   if(!strncmp(c,"log",3) && (c[3]==0 || c[3]==' ')){                   /* D370: log true | log off | log (state) */
     const char *a=c+3;while(*a==' ')++a;
     if(!strcmp(a,"true") || !strcmp(a,"on") || !strcmp(a,"1")){usbMsgRd=-1;gUsbLogOn=true;usbText("> log on (kernel log from the oldest data in the buffer, then live)\n");}

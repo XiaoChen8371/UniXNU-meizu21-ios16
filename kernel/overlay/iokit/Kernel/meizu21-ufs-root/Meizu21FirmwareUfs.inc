@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Only the ADSP worker enters this path, after normal UFS/GPU coexistence is
+// Firmware and diagnostic reads begin after normal UFS/GPU coexistence is
 // qualified. The live stock layout places modem_a on UFS LUN 4. No write API,
 // alternate-slot fallback or fixed personal GPT identifiers are used here.
 #include "battery/Meizu21Firmware.h"
 #include "battery/Meizu21FirmwareGpt.h"
+#include "MeizuAmpCalibration.h"
 static Meizu21FirmwarePartition gMeizu21Modem;
 static unsigned gMeizu21ModemStage;
 static uint32_t gMeizu21ModemResult,gMeizu21ModemSense;
@@ -24,7 +25,7 @@ static IOReturn meizu21FirmwareTransfer(const Meizu21FirmwareReadGrant &grant,ui
     gFirmwareReadGrant=grant;
     IOReturn status=hostScsi((uint8_t)grant.lun,cdb,blocks?10:6,blocks!=0,blocks*4096,1000000,&scsi);
     if(status==kIOReturnSuccess && blocks)memcpy(to,gHost.virt+kDataOffset,blocks*4096);
-    gMeizu21ModemResult=static_cast<uint32_t>(status);gMeizu21ModemSense=gRootDiagnostic.sense;
+    if(grant.lun==4){gMeizu21ModemResult=static_cast<uint32_t>(status);gMeizu21ModemSense=gRootDiagnostic.sense;}
     gFirmwareReadGrant={};
     IOLockUnlock(gHost.lock);return status;
 }
@@ -61,6 +62,36 @@ extern "C" int meizu21_modem_read(uint64_t lba,uint32_t blocks,void *to) {
        lba>=gMeizu21Modem.blocks || blocks>gMeizu21Modem.blocks-lba)return 0;
     const Meizu21FirmwareReadGrant grant={2,gMeizu21Modem.first,gMeizu21Modem.blocks,4};
     return meizu21FirmwareTransfer(grant,gMeizu21Modem.first+lba,blocks,to)==kIOReturnSuccess;
+}
+
+// Called once by the audio boot worker when the calibration diagnostic is enabled.
+static bool meizu21ReadAmpCalibration(MeizuAmpCalibration &out) {
+    if (!gHost.ready || gHost.poisoned || !meizu21NativeGpuFsAllowed())
+        return false;
+
+    static uint8_t sector[4096], entries[16384];
+    const Meizu21FirmwareReadGrant gpt = {3, 0, 0, 0};
+    if (meizu21FirmwareTransfer(gpt, 1, 1, sector) != kIOReturnSuccess)
+        return false;
+    const uint32_t bytes = meizu21_fw_gpt_bytes(sector, sizeof(sector));
+    if (!bytes || meizu21FirmwareTransfer(gpt, 2, (bytes + 4095) / 4096, entries) != kIOReturnSuccess)
+        return false;
+
+    constexpr unsigned recordOffset = 0x11c00;
+    constexpr unsigned recordSector = recordOffset / 4096;
+    constexpr unsigned inSector = recordOffset % 4096;
+    Meizu21FirmwarePartition part = {};
+    if (!meizu21_fw_gpt_partition_named(sector, entries, bytes, "private", &part) ||
+        part.blocks <= recordSector)
+        return false;
+
+    const uint64_t lba = part.first + recordSector;
+    const Meizu21FirmwareReadGrant calibration = {4, lba, 1, 0};
+    if (meizu21FirmwareTransfer(calibration, lba, 1, sector) != kIOReturnSuccess)
+        return false;
+    const bool valid = meizu21ParseAmpCalibration(sector + inSector, sizeof(sector) - inSector, out);
+    memset(sector, 0, sizeof(sector));
+    return valid;
 }
 
 /* D374: the Wi-Fi reference firmware (linux-firmware WCN7850 files: amss, m3, board data) is a 17 MiB FAT16 image carried inside the kernel, so it travels with the boot image.

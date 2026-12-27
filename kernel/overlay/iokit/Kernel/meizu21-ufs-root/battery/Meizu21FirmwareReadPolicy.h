@@ -7,9 +7,10 @@ struct Meizu21FirmwareReadGrant {unsigned active;uint64_t first,blocks;unsigned 
 // active 1: primary GPT metadata (LBA 1..5) and TEST UNIT READY on LUN 4.
 // active 2: READ(10) wholly inside the already validated modem_a range.
 // active 3 (D371): READ(10) of LBA 0..5, or wholly inside the five blocks named by the grant (the backup GPT), on LUN 0. Read only.
+// active 4: READ(10) of the single factory-calibration sector validated by the caller on LUN 0.
 static inline bool meizu21UfsFirmwareCommandAllowed(const uint8_t *u,unsigned n,unsigned dir,
     uint32_t bytes,const Meizu21FirmwareReadGrant &grant) {
-    if(!u || n<32 || !grant.active || grant.active>3 || u[0]!=1 || (grant.lun!=4 && grant.lun!=0) || u[2]!=grant.lun ||
+    if(!u || n<32 || !grant.active || grant.active>4 || u[0]!=1 || (grant.lun!=4 && grant.lun!=0) || u[2]!=grant.lun ||
        u[3] || u[4] || u[5] || u[6] || u[7] || u[8] || u[9] || u[10] || u[11] ||
        bytes>131072 || (bytes&4095) || u[1]!=(bytes?0x40:0) || dir!=(bytes?2u:0u))return false;
     uint32_t transfer=(uint32_t(u[12])<<24)|(uint32_t(u[13])<<16)|(uint32_t(u[14])<<8)|u[15];
@@ -27,6 +28,7 @@ static inline bool meizu21UfsFirmwareCommandAllowed(const uint8_t *u,unsigned n,
     if(!blocks || blocks>32 || bytes!=blocks*4096u)return false;
     if(grant.active==1)return (lba==1 && blocks==1) || (lba==2 && blocks<=4);
     if(grant.active==3)return grant.lun==0 && ((lba+blocks<=6) || (grant.blocks==5 && lba>=grant.first && lba+blocks<=grant.first+grant.blocks));
+    if(grant.active==4)return grant.lun==0 && grant.blocks==1 && blocks==1 && lba==grant.first;
     return grant.blocks && grant.first<=0xffffffffu && grant.blocks<=0x100000000ULL-grant.first &&
         lba>=grant.first && lba-grant.first<grant.blocks && blocks<=grant.blocks-(lba-grant.first);
 }

@@ -182,7 +182,8 @@ int graphOpen(unsigned cap, unsigned pos, unsigned perf, unsigned dir, unsigned 
 int graphConfig(unsigned type, unsigned idx, unsigned sd) {
     Pkt p;begin(p, gSrc, 1, 0x01001006, true);
     param(p, 0x6000 + gOpenN, 0x08001019, 32 - 16);put(p, type);put(p, idx);put16(p, (uint16_t)sd, 1);put(p, 0);pad8(p);      // I2S interface: type, index, data line, word select internal (we are master)
-    param(p, 0x6000 + gOpenN, 0x08001017, 32 - 16);put(p, 48000);put16(p, (uint16_t)meizu21_amp_bits, 2);put(p, 1);pad8(p);              // 48 kHz, 16 or 32 bit (Android: bit_width 24 = 32-bit slot), 2 channels, fixed point
+    const uint16_t epBw = (meizu21_amp_bits == 32) ? 24 : (uint16_t)meizu21_amp_bits;
+    param(p, 0x6000 + gOpenN, 0x08001017, 32 - 16);put(p, 48000);put16(p, epBw, 2);put(p, 1);pad8(p);              // 48 kHz, 24-bit in 32-bit slot (stock Flyme) or 16-bit, 2 channels, fixed point
     param(p, 0x6000 + gOpenN, 0x08001018, 24 - 16);put(p, 1);pad8(p);                                                          // frame size factor
     finish(p, true);
     return send(p, 0x01001006, 0, 3000, "SET_CFG I2S sink");
@@ -262,9 +263,48 @@ static int openTwoN(unsigned n) {
 // upstream sends it to the module instance as destination port, the APM instance 1 is the fallback
 static int shmFormat(unsigned n, unsigned dest) {
     Pkt p;begin(p, 1, dest, 0x01001006, true);
+    const uint16_t bw = (meizu21_amp_bits == 32) ? 24 : (uint16_t)meizu21_amp_bits;
+    const uint16_t bps = (uint16_t)meizu21_amp_bits;
+    const uint16_t qf = (meizu21_amp_bits == 32) ? 27 : (uint16_t)(bw - 1);
     param(p, 0x7000 + n, 0x0800100C, 32);
-    put(p, 1);put(p, 0x09001000);put(p, 36);                                  // media_format: fixed point, PCM, payload_size (upstream: total - 12)
-    put(p, 48000);put16(p, (uint16_t)meizu21_amp_bits, 1);put16(p, (uint16_t)meizu21_amp_bits, (uint16_t)(meizu21_amp_bits - 1));put16(p, 1, 2);put(p, 0x00000201);pad8(p);   // rate, bit width, LSB aligned, bits/sample, q15, little endian, 2 channels, FL FR
+    put(p, 1);put(p, 0x09001000);put(p, 20);                                  // media_format: fixed point, PCM, payload_size (16 + 4 = 20; 12 + 20 = 32)
+    put(p, 48000);put16(p, bw, 1);put16(p, bps, qf);put16(p, 1, 2);put(p, 0x00000201);pad8(p);   // 48 kHz, Q27 (bw 24, LSB aligned, bps 32, Q27) or 16-bit Q15, LE, stereo FL/FR
+    finish(p, true);
+    const uint32_t from = __atomic_load_n(&gGprN, __ATOMIC_ACQUIRE);
+    if (meizu21_adsp_send(gGprChannel, p.b, p.n)) return -2;
+    return waitFor(from, 0x01001006, 0, 3000);
+}
+// Exp 4: 3-module graph inserting MODULE_ID_PCM_CNV (0x07001003, instance 0x7100+n) in container 0x5000+n
+// between WR_SH_MEM_EP (0x7000+n, PCM_INTERLEAVED) and I2S_SINK (0x6000+n, PCM_DEINTERLEAVED_UNPACKED).
+static int openThreeN(unsigned n) {
+    Pkt p;begin(p, 1, 1, 0x01001000, true);
+    sgBlock(p, n);
+    param(p, 1, 0x08001000, 56);put(p, 2);
+    put(p, 0x5000 + n);put(p, 1);put(p, 0x08001011);put(p, 8);put(p, 1);put(p, 0x0B001001);
+    put(p, 0x5100 + n);put(p, 1);put(p, 0x08001011);put(p, 8);put(p, 1);put(p, 0x0B001001);pad8(p);
+    param(p, 1, 0x08001002, 56);put(p, 2);
+    put(p, 0x4000 + n);put(p, 0x5000 + n);put(p, 2);put(p, 0x07001000);put(p, 0x7000 + n);put(p, 0x07001003);put(p, 0x7100 + n);
+    put(p, 0x4000 + n);put(p, 0x5100 + n);put(p, 1);put(p, 0x0700100A);put(p, 0x6000 + n);pad8(p);
+    param(p, 1, 0x08001003, 80);put(p, 3);
+    put(p, 0x7000 + n);put(p, 1);put(p, 0x08001015);put(p, 8);put(p, 0);put(p, 1);
+    put(p, 0x7100 + n);put(p, 1);put(p, 0x08001015);put(p, 8);put(p, 1);put(p, 1);
+    put(p, 0x6000 + n);put(p, 1);put(p, 0x08001015);put(p, 8);put(p, 1);put(p, 0);pad8(p);
+    param(p, 1, 0x08001004, 40);put(p, 2);
+    put(p, 0x7000 + n);put(p, 1);put(p, 0x7100 + n);put(p, 2);
+    put(p, 0x7100 + n);put(p, 1);put(p, 0x6000 + n);put(p, 2);pad8(p);
+    finish(p, true);
+    const uint32_t from = __atomic_load_n(&gGprN, __ATOMIC_ACQUIRE);
+    if (meizu21_adsp_send(gGprChannel, p.b, p.n)) return -2;
+    return waitFor(from, 0x01001000, 0, 3000);
+}
+static int cnvFormat(unsigned n, unsigned dest, uint32_t paramSz, uint32_t paySz) {
+    Pkt p;begin(p, 1, dest, 0x01001006, true);
+    const uint16_t bw = (meizu21_amp_bits == 32) ? 24 : (uint16_t)meizu21_amp_bits;
+    const uint16_t bps = (uint16_t)meizu21_amp_bits;
+    const uint16_t qf = (meizu21_amp_bits == 32) ? 27 : (uint16_t)(bw - 1);
+    param(p, 0x7100 + n, 0x08001008, paramSz);
+    put(p, 1);put(p, 0x09001000);put(p, paySz);
+    put16(p, bw, 1);put16(p, bps, qf);put16(p, 1, 3);put16(p, 0, 2);put(p, 0x00000201);pad8(p);
     finish(p, true);
     const uint32_t from = __atomic_load_n(&gGprN, __ATOMIC_ACQUIRE);
     if (meizu21_adsp_send(gGprChannel, p.b, p.n)) return -2;
@@ -402,12 +442,27 @@ extern "C" void meizu21_audio_stage(unsigned st) {
         IOLog("MEIZU AUDIO STAGE 1: MI2S pins -> %d, i2s0 pins -> %d\n", meizu21_mi2s_pins(1), meizu21_mi2s0_pins(1));
         (void)prmCore(1);(void)prmCore(2);   // D341: no bit-clock request at all, the DSP asks for its own clock
         IOSleep(50);meizu21_mi2s_sample("stage 1, clock on");
-        const int op = openTwoN(n);IOLog("MEIZU AUDIO STAGE 1: graph open -> %d\n", op);
+        int op = openThreeN(n);bool useCnv = (op == 0);
+        if (op != 0) {
+            IOLog("MEIZU AUDIO STAGE 1: PCM_CNV graph open failed %d, falling back to 2-module\n", op);
+            (void)closeAll();gOpenN = ++n;
+            op = openTwoN(n);
+        }
+        IOLog("MEIZU AUDIO STAGE 1: graph open (%s) -> %d\n", useCnv ? "PCM_CNV" : "2-module", op);
         if (op != 0) {(void)closeAll();break;}
         int fm = shmFormat(n, 0x7000 + n);if (fm != 0) fm = shmFormat(n, 1);
+        int cnv = -1;
+        if (useCnv) {
+            cnv = cnvFormat(n, 0x7100 + n, 30, 18);
+            if (cnv != 0) cnv = cnvFormat(n, 1, 30, 18);
+            if (cnv != 0) cnv = cnvFormat(n, 0x7100 + n, 32, 20);
+            if (cnv != 0) cnv = cnvFormat(n, 1, 32, 20);
+        }
         const int cfg = graphConfig(gCfgType, gCfgIdx, gCfgSd);
         const int pr = apmQuiet(0x01001001, 0x4000 + n);
-        IOLog("MEIZU AUDIO STAGE 1: source format %d, I2S config (type %u, interface %u, data line %u) %d, PREPARE %d\n", fm, gCfgType, gCfgIdx, gCfgSd, cfg, pr);
+        const unsigned expBw = (meizu21_amp_bits == 32) ? 24u : (unsigned)meizu21_amp_bits;
+        const unsigned expQf = (meizu21_amp_bits == 32) ? 27u : (expBw - 1u);
+        IOLog("MEIZU AUDIO STAGE 1: source format %d (bw %u al 1 bps %d qf %u), cnv format %d, I2S config (type %u, interface %u, data line %u, bw %u) %d, PREPARE %d\n", fm, expBw, meizu21_amp_bits, expQf, cnv, gCfgType, gCfgIdx, gCfgSd, expBw, cfg, pr);
         break;
     }
     case 2: {
@@ -555,6 +610,8 @@ static uint8_t gAuRing[1048576];   // D369: 32-bit stereo, 8 bytes a frame: 2.7 
 static uint32_t gAuOnset, gAuSlack = 49152;static bool gAuOnsetSet;   // D369: ring position of the first loud sample after silence
 static volatile uint32_t gAuW, gAuR, gAuBelow, gAuMuted;
 static volatile uint64_t gAuLoudMs;
+extern "C" {volatile uint32_t meizu21_audio_live_peak; volatile uint64_t meizu21_audio_live_ms;}
+static int64_t gAuRingLp;
 static volatile int gAuUp;
 static uint64_t auNowMs() {uint64_t ns = 0;absolutetime_to_nanoseconds(mach_absolute_time(), &ns);return ns / 1000000;}
 static int auOpen(dev_t, int, int, struct proc *) {return 0;}
@@ -569,7 +626,7 @@ static int auWrite(dev_t, struct uio *u, int) {
     // the loud part never reached the loudness check and the stream never started. The oldest bytes give way instead.
     if ((uint32_t)len > sizeof gAuRing) {IOLockUnlock(gAuLock);return EINVAL;}
     if ((uint32_t)len > sizeof gAuRing - (gAuW - gAuR)) gAuR = gAuW + (uint32_t)len - (uint32_t)sizeof gAuRing;
-    uint32_t left = (uint32_t)len, pos = gAuW % sizeof gAuRing;int err = 0;bool loud = false;
+    uint32_t left = (uint32_t)len, pos = gAuW % sizeof gAuRing;int err = 0;bool loud = false; uint64_t bufBassSum = 0, bufAvgSum = 0; uint32_t bufFrames = 0;
     while (left && !err) {
         uint32_t c = sizeof gAuRing - pos;if (c > left) c = left;
         err = uiomove((const char *)gAuRing + pos, (int)c, u);
@@ -577,7 +634,7 @@ static int auWrite(dev_t, struct uio *u, int) {
         const int32_t *sm = (const int32_t *)(gAuRing + pos);
         for (uint32_t i = 0; i + 1 < c / 4; i += 2) {   // D431: statistics of what arrives
             const int32_t l = sm[i], r = sm[i + 1];const uint32_t al = l < 0 ? 0u - (uint32_t)l : (uint32_t)l, ar = r < 0 ? 0u - (uint32_t)r : (uint32_t)r;
-            gAuIn.frames++;if (al > gAuIn.peak) gAuIn.peak = al;if (ar > gAuIn.peak) gAuIn.peak = ar;gAuIn.bits |= (uint32_t)l | (uint32_t)r;
+            gAuIn.frames++;if (al > gAuIn.peak) gAuIn.peak = al;if (ar > gAuIn.peak) gAuIn.peak = ar;gAuIn.bits |= (uint32_t)l | (uint32_t)r; {const int64_t mono = ((int64_t)l + (int64_t)r) >> 1; gAuRingLp += (mono - gAuRingLp) >> 6; bufBassSum += (uint64_t)(gAuRingLp < 0 ? -gAuRingLp : gAuRingLp); bufAvgSum += (uint64_t)(mono < 0 ? -mono : mono); bufFrames++;}
             if (!l && !r) gAuIn.zeros++;if (l != r) gAuIn.differ++;
             const int64_t step = (int64_t)l - gAuIn.last;if (step > (1LL << 30) || step < -(1LL << 30)) gAuIn.jumps++;gAuIn.last = l;
             if (gAuDumpArm && gDumpInN < 8192 && (gDumpInN || al > 0x20000)) gDumpIn[gDumpInN++] = l;
@@ -588,7 +645,7 @@ static int auWrite(dev_t, struct uio *u, int) {
         }
         pos = (pos + c) % sizeof gAuRing;gAuW += c;left -= c;
     }
-    if (loud) gAuLoudMs = auNowMs();
+    if (loud && bufFrames > 0) {const uint64_t lnow = auNowMs(); gAuLoudMs = lnow; if (!gAuMuted) {const uint64_t bAvg = bufBassSum / bufFrames; const uint64_t fAvg = bufAvgSum / bufFrames; const uint64_t mix = bAvg * 3ULL + fAvg; const uint32_t en = mix > 0x7fffffffULL ? 0x7fffffffu : (uint32_t)mix; __atomic_store_n(&meizu21_audio_live_peak, en, __ATOMIC_RELAXED); __atomic_store_n(&meizu21_audio_live_ms, lnow, __ATOMIC_RELEASE);}}
     {const uint64_t now = auNowMs();if (gAuIn.at && now - gAuIn.at < 1000 && now - gAuIn.at > gAuIn.gap) gAuIn.gap = (uint32_t)(now - gAuIn.at);gAuIn.at = now;}
     IOLockUnlock(gAuLock);
     return err;
@@ -685,7 +742,7 @@ static void auFill(uint8_t *dst) {
         return;
     }
     if (gAuDumpArm) for (unsigned i = 0; i < frames && gDumpOutN < 8192; i++) if (gDumpOutN || res[2 * i] > 0x20000 || res[2 * i] < -0x20000) gDumpOut[gDumpOutN++] = res[2 * i];
-    if (w32) memcpy(dst, res, frames * 8);
+    if (w32) {int32_t *o32 = (int32_t *)dst;for (unsigned i = 0; i < frames * 2; i++) o32[i] = res[i] >> 4;}
     else {int16_t *o16 = (int16_t *)dst;for (unsigned i = 0; i < frames * 2; i++) o16[i] = (int16_t)(res[i] >> 16);}
 }
 static bool gAuTook;
@@ -762,8 +819,8 @@ static void auPump(void *, wait_result_t) {
         if (meizu21_au_restart) {meizu21_au_restart = 0;gAu32Bad = false;auEnd();gAuUp = 0;gAuOnsetSet = false;continue;}   // D429
         if (now - gAuLoudMs > 30000) {auEnd();gAuUp = 0;gAuOnsetSet = false;continue;}   // D369: 30 s of silence (was 4 s)
         {static uint64_t said;if (now - said > 2000) {said = now;
-            IOLog("MEIZU AUDIO D431 in: frames %u peak %08x bits %08x zero %u jumps %u lr-differ %u write-gap %u ms | underrun %u skipped %u dropped %u\n",
-                  gAuIn.frames, gAuIn.peak, gAuIn.bits, gAuIn.zeros, gAuIn.jumps, gAuIn.differ, gAuIn.gap, gAuIn.under, gAuSkipped, gAuDropped);
+            IOLog("MEIZU AUDIO D431 in: frames %u peak %08x bits %08x zero %u jumps %u lr-differ %u write-gap %u ms | underrun %u skipped %u dropped %u done %u\n",
+                  gAuIn.frames, gAuIn.peak, gAuIn.bits, gAuIn.zeros, gAuIn.jumps, gAuIn.differ, gAuIn.gap, gAuIn.under, gAuSkipped, gAuDropped, (unsigned)(gShmDone - gAuBase));
             gAuIn.frames = gAuIn.peak = gAuIn.bits = gAuIn.zeros = gAuIn.jumps = gAuIn.differ = gAuIn.gap = gAuIn.under = 0;}}
         if (gAuDumpArm && gDumpInN == 8192 && gDumpOutN == 8192) {   // one line a turn of this loop, so that none is lost
             const uint32_t side = gDumpAt >> 16, k = gDumpAt & 0xffff;const uint32_t *w = (const uint32_t *)(side ? gDumpOut : gDumpIn) + k;

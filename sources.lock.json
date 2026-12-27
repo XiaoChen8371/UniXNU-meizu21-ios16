@@ -6,7 +6,7 @@
     "overlay": "kernel/overlay",
     "workspace": "native/xnu-meizu21",
     "modified_files": 118,
-    "added_files": 569
+    "added_files": 561
   },
   "bootloader": {
     "repository": "https://github.com/UniXNU/DarwinBoot.git",
