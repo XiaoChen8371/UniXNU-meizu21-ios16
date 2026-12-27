@@ -28,13 +28,32 @@ Snapdragon 8 Gen 3 (SM8650) · Adreno 750 · Darwin 22 / XNU 8796.141.3
 | **桌面/控制中心/灵动岛适配** | Stage 12 | ✅ 真机 | `board/components/MeizuDesktopCompat.c`：控制中心竖屏居中、右侧音量条位置与灵动岛参数（`com.meizu.compat.plist` 热加载）、标准 iPhone X 桌面布局修正；`sweet_amfi.c` 放行用户侧载 App `@rpath`。 |
 | **Metal 与壁纸管线修复** | Stage 12aa–12af (`v27–v32`) | ⚠️ `v27–v31` 真机 / `v32` 离线编译校验 | `SweetSurface.cpp` 补齐 selector 13 `maxWidth/maxHeight/maxBytesPerRow`；`board/graphics/MeizuMetalFix.m`（v32）补齐 `<MTL*>` 协议声明、Turnip heap/aliasable 函数接入、PaperBoardUI ATX→PNG 回退、MZPB v2 色彩元数据保留与 `420f/420v -> 32BGRA` IOSurface 转换（`v32` 已在主机完成离线编译与回环校验，待真机实测）。 |
 | **音频调试扩展** | Exp 1–4 | ⚠️ 部分真机 | `Meizu21Gpr.inc` 24-bit Q27 与 3 模块 `PCM_CNV` 图路径、`MeizuAmpCalibration.h` 只读出厂校准对比诊断（`meizu21_amp_cal_diag=1`）；扬声器音质仍属未彻底解决项。 |
-| **命令行刷机与回滚工具** | 本次收尾 | ✅ 主机测试 | `tools/flash-meizu21.py`（跨平台 Python 3 CLI）与 `tools/windows/flash-meizu21.ps1`（Windows PowerShell CLI）：支持 `verify` / `info` / `boot` / `full` / `rollback` 五个子命令、96 MiB + `ANDROID!` + `AVBf` + SHA-256 强制校验、`--dry-run` 演练与防误刷保护。 |
+| **交互式双系统刷机向导 & 安卓切换模块** | 本次收尾 | ✅ 主机测试 | `tools/meizu21-wizard.py`（跨平台）与 `tools/windows/meizu21-wizard.ps1`（Windows 原生）：打开即分步提示操作流程与风险、手把手引导进 Fastboot、自定义设置苹果/安卓各自空间（多少 G，带可视化容量条）、校验并刷入镜像，最后自动打包 `board/android/meizu21-dualboot-return/` 安卓返回切换模块（Magisk/KernelSU/SukiSU/APatch）并支持一键 `adb push`；同时保留非交互 CLI `tools/flash-meizu21.py` / `tools/windows/flash-meizu21.ps1`。 |
 
 详见 [docs/stage12-features.md](docs/stage12-features.md) 与 [docs/status.md](docs/status.md)。
 
 ## 命令行刷机快速上手
 
 > 刷机前请**务必自行备份原厂 `boot.img`**（fastboot 无法从手机回读 `boot` 分区）。仓库不包含构建产出的 `boot.img` / `system.img` / `data.img`。
+
+### 方式一：交互式引导刷机向导（推荐新手 / 双系统全流程）
+
+打开后即展示分步菜单与引导界面：**刷前风险提示 → 引导进入 Fastboot 模式 → 自定义苹果/安卓各分多少 G（带可视化容量条）→ 校验并刷入镜像 → 自动打包并引导在安卓刷入「双系统返回切换模块」**（支持 `--demo` / `-Demo` 不连手机完整预览全部步骤）：
+
+```bash
+# 跨平台 Python 交互式向导（Windows / Linux / macOS）
+python3 tools/meizu21-wizard.py
+python3 tools/meizu21-wizard.py --demo       # 离线演示模式，不连手机可预览全流程
+python3 tools/meizu21-wizard.py --dry-run    # 只做校验并打印指令，绝不写入
+```
+
+```powershell
+# Windows 原生 PowerShell 交互式向导（无需安装 Python）
+.\tools\windows\meizu21-wizard.ps1
+.\tools\windows\meizu21-wizard.ps1 -Demo
+```
+
+### 方式二：无交互命令行工具（适合老手 / 自动化脚本）
 
 ### 跨平台 Python 命令行（Windows / Linux / macOS）
 

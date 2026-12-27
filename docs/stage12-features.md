@@ -71,7 +71,8 @@
   - `v32`：修复 `-[PBUIImageEncoder saveUIImage:error:]` 返回类型为 `id`（避免 64 位指针截断），并在 `+[PFParallaxLayerStackArchiver loadLayerStackFromURL:options:error:]` 将 2-plane `420f/420v` 转为 1-plane `32BGRA` IOSurface（附准确 BT.601/BT.709 与 Display P3/sRGB 色彩空间）。
 - **状态**：`v27–v31` 已真机验证（设置壁纸不再闪退，系统默认壁纸可用，照片壁纸曾仍显纯黑）；**`v32` 已完成离线编译与回环打包校验，尚未刷入真机验证**。
 
-## 7. 音频诊断与命令行刷机工具
+## 7. 音频诊断、交互式刷机向导与安卓切换模块
 
 - **音频**：`Meizu21Gpr.inc` 增加 24-bit Q27 与 3 模块 `PCM_CNV` 路径，`MeizuAmp.inc` / `MeizuAmpCalibration.h` / `Meizu21FirmwareUfs.inc` 增加只读出厂 `CAL_R_SEL` 校准对比诊断（`meizu21_amp_cal_diag=1`）；扬声器音质仍需继续排查。
-- **命令行刷机工具**：新增 `tools/flash-meizu21.py`（跨平台 Python 3 CLI）、`tools/windows/flash-meizu21.ps1`（Windows PowerShell CLI）与离线单元测试 `tools/tests/test_flash_meizu21.py`（主机验证 8/8 通过 + 真机镜像离线 `verify`/`--dry-run` 校验通过）。
+- **可配置分盘与安卓返回切换模块**：`MeizuGptSplitter.c` 新增 `MZSPCFG1` 可补丁容量配置块（`80..350 GiB`，默认 `100 GiB`）；新增 `board/android/meizu21-dualboot-return/` 模块源码（通过 Android 16 AIDL `IBootControl/default` 在 Flyme 启动后自动将下次启动槽设回 B 槽双系统菜单）。
+- **交互式刷机向导 & CLI 工具**：新增 `tools/meizu21-wizard.py`、`tools/windows/meizu21-wizard.ps1`、`tools/flash-meizu21.py`、`tools/windows/flash-meizu21.ps1` 及离线单元测试 `tools/tests/`（12/12 通过）。

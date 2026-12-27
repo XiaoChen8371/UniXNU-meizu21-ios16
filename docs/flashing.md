@@ -20,7 +20,28 @@
 
 userdata 至少要 90 GB。
 
-## 用命令行工具刷机（推荐）
+## 用交互式刷机向导（推荐）
+
+如果不熟悉 Fastboot 手动命令，可以直接运行**交互式命令行引导向导**，打开后按 6 步界面提示操作：
+
+```bash
+# 跨平台 Python 3（Windows / Linux / macOS）
+python3 tools/meizu21-wizard.py
+python3 tools/meizu21-wizard.py --demo     # 不连手机预览全部 6 步界面
+
+# Windows 原生 PowerShell（无需安装 Python）
+.\tools\windows\meizu21-wizard.ps1
+.\tools\windows\meizu21-wizard.ps1 -Demo
+```
+
+向导完整覆盖：
+1. **刷前风险提示**：数据清空警告、原厂 `boot.img` 备份提醒、开发版已知限制确认；
+2. **进入 Fastboot 引导**：按键方式（关机后音量下 + 电源）或安卓 USB 调试自动 `adb reboot bootloader`，自动体检机型/解锁/分区；
+3. **自定义苹果 / 安卓容量（多少 G）**：基于实测 `userdata` 大小设置 `unixnu`（80–350 GiB，推荐 ≥ 90 GiB，安卓至少保留 64 GiB），实时显示容量分配条，支持 UEFI 原地分盘（`MZSPCFG1` 配置块）或离线 `plan-dualboot-gpt.py`；
+4. **镜像强校验与刷写**：96 MiB + `ANDROID!` + `AVBf` + `SHA-256` 校验，分步刷入并检查 `slot-unbootable`；
+5. **安卓端双系统切换模块**：自动从 `board/android/meizu21-dualboot-return/` 打包 `meizu21-dualboot-return-magisk-v2.zip`（支持一键 `adb push` 到 `/sdcard/Download/`），引导在安卓的 Magisk / KernelSU / SukiSU / APatch 中刷入，使每次从安卓重启后自动回到 B 槽双系统图形菜单。
+
+## 用无交互命令行工具刷机（适合老手 / 脚本）
 
 本仓库提供两套**纯命令行**刷机与回滚工具（均支持离线校验、`--dry-run` 演练、只读设备探测、仅更新 `boot` 保留数据、完整首刷以及安全回滚）：
 
