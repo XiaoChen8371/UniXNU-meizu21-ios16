@@ -198,14 +198,14 @@ paths = ["scripts/build-release.sh", "board/package-gpu.py", "board/prepare-nati
 inputs = ["XNU 8796.141.3 kernel, iOS 16.5 20F66 user space, private inputs listed in proprietary-files.txt."]
 configuration = ["MEIZU21_RELEASE=1: serial log off by default, quiet daemons, boot arguments under the 600-character limit.", "CLI flashing tools (tools/flash-meizu21.py and tools/windows/flash-meizu21.ps1) enforce 96 MiB + ANDROID! + AVBf + SHA-256 and product/unlocked checks."]
 procedure = ["python3 native/meizu21/tools/make-private-inputs.py", "bash build/build-release.sh", "python3 tools/flash-meizu21.py verify boot.img --deep", "python3 tools/flash-meizu21.py boot boot.img --slot b --set-active"]
-findings = ["The build checks marker strings in every product so a stale object never reaches a package.", "make-private-inputs.py regenerated the six firmware headers and the Wi-Fi image byte-identical to the development tree on 2026-11-28.", "Interactive guided dual-boot wizards (tools/meizu21-wizard.py and tools/windows/meizu21-wizard.ps1), Android IBootControl dual-boot return module (board/android/meizu21-dualboot-return/), and non-interactive CLI flashers passed 13/13 offline unit and walkthrough tests."]
+findings = ["The build checks marker strings in every product so a stale object never reaches a package.", "make-private-inputs.py regenerated the six firmware headers and the Wi-Fi image byte-identical to the development tree on 2026-11-28.", "Interactive guided dual-boot wizards (tools/meizu21-wizard.py and tools/windows/meizu21-wizard.ps1), Android IBootControl dual-boot return module (board/android/meizu21-dualboot-return/), and non-interactive CLI flashers passed 14/14 offline unit and walkthrough tests."]
 completion = ["A clean checkout builds the boot image and the phone boots it; CLI flasher verifies, flashes boot-only/full, and safely rolls back."]
 limits = ["A clean-machine build has not been run end to end; GpuZapAssets.h has no generator."]
 next_action = ["Run the full build in a fresh environment and record the result."]
 evidence = [
   { kind = "source", reference = "docs/building.md", result = "Build steps and verified parts." },
   { kind = "source", reference = "tools/flash-meizu21.py", result = "Cross-platform CLI flashing, verification and rollback utility." },
-  { kind = "host", command = "python3 -m unittest discover -s tools/tests -v", revision = "efb616e6a0d7dc5ed2acb3e5c1b43b3151be7e1d", reference = "tools/tests/test_flash_meizu21.py", result = "13/13 offline unit and interactive wizard walkthrough tests pass; PowerShell CLI and wizard AST/demo checks pass." },
+  { kind = "host", command = "python3 -m unittest discover -s tools/tests -v", revision = "ce42f5d96c029f75bfb3467198dbcf806c375217", reference = "tools/tests/test_flash_meizu21.py", result = "14/14 offline unit and interactive wizard walkthrough tests pass; PowerShell CLI and wizard AST/demo checks pass." },
 ]
 
 [[area]]
