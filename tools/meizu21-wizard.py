@@ -18,14 +18,17 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import importlib.util
 import os
 import struct
 import subprocess
 import sys
+import time
 import unicodedata
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Optional
 
@@ -182,6 +185,72 @@ def patch_splitter_ios_gib(raw_efi_or_payload: bytes, ios_gib: int) -> tuple[byt
     buf = bytearray(raw_efi_or_payload)
     struct.pack_into("<II", buf, idx + 8, ios_gib, 0)
     return bytes(buf), True
+
+
+def patch_splitter_boot_image(src_boot: Path, dst_boot: Path, ios_gib: int) -> tuple[Path, str]:
+    """Patch MZSPCFG1 inside a 96 MiB AVB-sealed GptSplitter boot image without external tools."""
+    data = src_boot.read_bytes()
+    if len(data) != flash.BOOT_PARTITION_BYTES or data[:8] != b"ANDROID!":
+        raise flash.FlashError(f"Invalid 96 MiB GptSplitter boot image: {src_boot}")
+    footer = data[-64:]
+    magic, major, _, _, vb_off, vb_sz = struct.unpack_from(">4sIIQQQ", footer, 0)
+    if magic != b"AVBf" or major != 1 or vb_off + vb_sz > len(data) - 64:
+        raise flash.FlashError(f"Missing or corrupt AVB footer in {src_boot}")
+    vbmeta = data[vb_off : vb_off + vb_sz]
+
+    ksz = struct.unpack_from("<I", data, 8)[0]
+    if ksz == 0 or 0x1000 + ksz > vb_off:
+        raise flash.FlashError(f"Invalid kernel/payload size {ksz:#x} in {src_boot}")
+    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    raw = dec.decompress(data[0x1000 : 0x1000 + ksz]) + dec.flush()
+    dtb = dec.unused_data
+
+    patched_raw, found = patch_splitter_ios_gib(raw, ios_gib)
+    if not found:
+        raise flash.FlashError(
+            f"{src_boot.name} does not contain an MZSPCFG1 config block (old fixed-100G splitter)."
+        )
+
+    gz_dtb = gzip.compress(patched_raw, compresslevel=6, mtime=0) + dtb
+    hdr = bytearray(data[:4096])
+    struct.pack_into("<I", hdr, 8, len(gz_dtb))
+    prefix = bytes(hdr) + gz_dtb + b"\x00" * ((-len(gz_dtb)) % 4096)
+    if len(prefix) > vb_off:
+        raise flash.FlashError(f"Patched splitter payload ({len(prefix):#x}) overlaps vbmeta ({vb_off:#x})")
+
+    out = bytearray(flash.BOOT_PARTITION_BYTES)
+    out[: len(prefix)] = prefix
+    out[vb_off : vb_off + vb_sz] = vbmeta
+    out[-64:] = footer
+
+    dst_boot.parent.mkdir(parents=True, exist_ok=True)
+    dst_boot.write_bytes(bytes(out))
+    sha = hashlib.sha256(out).hexdigest().lower()
+    dst_boot.with_suffix(".sha256").write_text(f"{sha.upper()}  {dst_boot.name}\n", encoding="utf-8")
+    return dst_boot, sha
+
+
+def detect_bundled_pack() -> dict[str, Optional[Path]]:
+    """Auto-detect ready-to-flash assets in unzipped FlashPack or repo directory."""
+    roots = [REPO_ROOT, Path.cwd()]
+    def first_existing(rels: list[str]) -> Optional[Path]:
+        for base in roots:
+            for r in rels:
+                p = base / r
+                if p.is_file():
+                    return p
+        return None
+    return {
+        "boot": first_existing(["images/boot.img", "boot.img"]),
+        "system": first_existing(["images/system.img", "system.img"]),
+        "data": first_existing(["images/data.img", "data.img"]),
+        "splitter": first_existing(["images/gpt-splitter-boot.img", "gpt-splitter-boot.img"]),
+        "module_zip": first_existing([
+            "android-module/meizu21-dualboot-return-magisk-v2.zip",
+            "meizu21-dualboot-return-magisk-v2.zip",
+        ]),
+        "stock": first_existing(["stock/boot.img"]),
+    }
 
 
 def scan_local_images(search_dirs: list[Path]) -> dict[str, list[Path]]:
@@ -404,9 +473,15 @@ def step_partition_allocator(dev: dict, demo: bool) -> dict:
             break
 
     print("\n  分盘执行方式说明：")
-    print("    • 方式 1（UEFI 自动分盘镜像）：刷入一次性 MeizuGptSplitter 镜像，手机自动分盘：")
-    print("      蓝屏探测 → 黄屏写入并回读校验 → 绿屏成功自动重进 Fastboot（青屏表示已分好）。")
-    print("      （若使用支持 MZSPCFG1 配置块的分盘镜像，向导可自动把上述 GiB 写入配置。）")
+    bundled = detect_bundled_pack()
+    has_splitter_img = bundled["splitter"] is not None
+    if has_splitter_img:
+        print(c(f"    • 方式 1（推荐，一键自动分盘）：检测到内置分盘镜像 {bundled['splitter'].name}，", "32"))
+        print(f"      向导将自动把你设定的 {plan['ios_gib']} GiB 写入配置并刷入执行；")
+        print("      手机屏幕会依次闪 蓝(探测) → 黄(写入校验) → 绿(完成)，随后自动重进 Fastboot！")
+    else:
+        print("    • 方式 1（UEFI 自动分盘镜像）：刷入一次性 MeizuGptSplitter 镜像，手机自动分盘：")
+        print("      蓝屏探测 → 黄屏写入并回读校验 → 绿屏成功自动重进 Fastboot（青屏表示已分好）。")
     print("    • 方式 2（离线 GPT 规划文件）：如果你已备份原厂 gpt_main0.bin / gpt_backup0.bin，")
     print(f"      可立即调用 plan-dualboot-gpt.py --ios-gib {plan['ios_gib']} 生成对应的 GPT 分区表。")
     print("    • 方式 3（我稍后手动分盘 / 仅演练）")
@@ -426,7 +501,35 @@ def step_partition_allocator(dev: dict, demo: bool) -> dict:
                 )
                 print(c(f"  [ OK ] GPT 规划已生成到: {out_dir}", "32"))
     elif split_way == "1":
-        print(f"  提示：在步骤 4 刷机前，如需先运行一次性分盘镜像，可先刷入 {plan['ios_gib']} GiB 的 GptSplitter 镜像并等待绿屏回 Fastboot。")
+        splitter_src = bundled["splitter"]
+        if not splitter_src and not demo:
+            cands = scan_local_images([Path.cwd(), REPO_ROOT, REPO_ROOT / "images", REPO_ROOT.parent / "d447-stage4-dualboot"])
+            splitter_src = pick_image_path("MeizuGptSplitter 一次性分盘镜像", cands["splitter"], required=False)
+        if splitter_src and not demo:
+            patched_path = REPO_ROOT / "out" / f"gpt-splitter-{plan['ios_gib']}g-boot.img"
+            patched_img, psha = patch_splitter_boot_image(splitter_src, patched_path, plan["ios_gib"])
+            print(c(f"  [ OK ] 已生成定制 {plan['ios_gib']} GiB 自动分盘镜像: {patched_img.name} (SHA256={psha[:16]}...)", "32"))
+            fb: flash.FastbootSession = dev["fb"]
+            fb.exec_write(["flash", "boot_b", str(patched_img)])
+            fb.exec_write(["set_active", "b"])
+            fb.exec_write(["reboot"])
+            if not fb.dry_run:
+                print(c("\n  手机正在自动分盘：请关注屏幕颜色 蓝 → 黄 → 绿，完成后将自动重启回 Fastboot...", "36"))
+                found_back = False
+                for _ in range(45):
+                    time.sleep(2)
+                    if fb.list_devices():
+                        found_back = True
+                        break
+                if not found_back:
+                    pause("若手机已回到 Fastboot 界面，请按回车继续检测 unixnu 分区...")
+                ux_hex = fb.getvar("partition-size:unixnu", required=False)
+                if not ux_hex:
+                    raise flash.FlashError("分盘后仍未检测到 unixnu 分区，请检查刚才屏幕颜色提示（红屏白条为错误码）。")
+                ux_gib = int(int(ux_hex, 16) // (1024**3))
+                print(c(f"  [ OK ] 分盘成功！已检测到新分区 unixnu = {ux_gib} GiB（首次切回安卓若进恢复模式，点清除数据即可）。", "32"))
+        elif demo:
+            print(c(f"  [演示模式] 将自动把 {plan['ios_gib']} GiB 写入 gpt-splitter-boot.img 并刷入 boot_b 自动分盘。", "35"))
 
     return {
         "mode": "dualboot_split",
@@ -446,9 +549,15 @@ def step_android_switch_module(demo: bool, dry_run: bool) -> None:
         "把下次启动槽设回 B 槽（双系统菜单），也可以在管理器里点一下 Action 按钮立即切回。",
     ], "36")
 
-    out_zip = REPO_ROOT / "out" / "meizu21-dualboot-return-magisk-v2.zip"
-    zip_path, sha = build_android_switch_module_zip(out_zip)
-    print(c(f"\n  [ OK ] 已从源码现打安卓切换模块安装包：", "32"))
+    bundled = detect_bundled_pack()
+    if bundled["module_zip"]:
+        zip_path = bundled["module_zip"]
+        sha = hashlib.sha256(zip_path.read_bytes()).hexdigest().lower()
+        print(c("\n  [ OK ] 已定位随包附带的安卓切换模块安装包：", "32"))
+    else:
+        out_zip = REPO_ROOT / "out" / "meizu21-dualboot-return-magisk-v2.zip"
+        zip_path, sha = build_android_switch_module_zip(out_zip)
+        print(c("\n  [ OK ] 已从源码现打安卓切换模块安装包：", "32"))
     print(f"    文件路径 : {zip_path}")
     print(f"    大小     : {zip_path.stat().st_size:,} 字节")
     print(f"    SHA-256  : {sha}")
@@ -487,18 +596,26 @@ def flow_full_install(dry_run: bool, demo: bool) -> None:
     part_cfg = step_partition_allocator(dev, demo)
 
     section("步骤 4/6", "选择并校验刷机镜像（boot.img / system.img / data.img）")
-    search_dirs = [Path.cwd(), REPO_ROOT, REPO_ROOT.parent / "d447-stage4-dualboot"]
+    bundled = detect_bundled_pack()
+    search_dirs = [Path.cwd(), REPO_ROOT, REPO_ROOT / "images", REPO_ROOT.parent / "d447-stage4-dualboot"]
     cands = scan_local_images(search_dirs)
 
     if demo:
-        print(c("  [演示模式] 实际刷机时此处会扫描并校验 96 MiB boot.img (ANDROID! + AVBf + SHA-256)、system.img、data.img。", "35"))
-        boot_img = Path("./D447-Stage4-DualBootUI-Stage12af-v32-boot.img")
-        sys_img = Path("./system.img")
-        data_img = Path("./data.img")
+        print(c("  [演示模式] 实际刷机时此处会自动读取并校验随包镜像 (boot.img / system.img / data.img)。", "35"))
+        boot_img = bundled["boot"] or Path("./images/boot.img")
+        sys_img = bundled["system"] or Path("./images/system.img")
+        data_img = bundled["data"] or Path("./images/data.img")
     else:
-        boot_img = pick_image_path("96 MiB iOS boot.img", cands["boot"], required=True)
-        sys_img = pick_image_path("iOS system.img (sparse)", cands["system"], required=True)
-        data_img = pick_image_path("iOS data.img (sparse)", cands["data"], required=True)
+        if bundled["boot"] and bundled["system"] and bundled["data"]:
+            print(c("  [自动检测] 已发现随包完整镜像（免手动选路径）：", "32"))
+            print(f"    boot.img   : {bundled['boot']}")
+            print(f"    system.img : {bundled['system']}")
+            print(f"    data.img   : {bundled['data']}")
+            boot_img, sys_img, data_img = bundled["boot"], bundled["system"], bundled["data"]
+        else:
+            boot_img = bundled["boot"] or pick_image_path("96 MiB iOS boot.img", cands["boot"], required=True)
+            sys_img = bundled["system"] or pick_image_path("iOS system.img (sparse)", cands["system"], required=True)
+            data_img = bundled["data"] or pick_image_path("iOS data.img (sparse)", cands["data"], required=True)
         assert boot_img and sys_img and data_img
         bres = flash.verify_boot_image(boot_img, is_stock=False, deep=False)
         sres = flash.verify_sparse_image(sys_img, "system")
