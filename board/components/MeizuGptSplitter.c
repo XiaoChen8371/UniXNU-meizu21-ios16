@@ -32,6 +32,19 @@ int memcmp(const void *a, const void *b, size_t n) {
     return 0;
 }
 
+/* Patchable binary config block so flashing tools can set desired iOS GiB
+ * (80..350 GiB, default 100 GiB) without recompiling MeizuGptSplitter.efi. */
+struct mz_split_cfg {
+    char magic[8];
+    uint32_t ios_gib;
+    uint32_t reserved;
+};
+static const volatile struct mz_split_cfg g_mz_split_cfg = {
+    { 'M', 'Z', 'S', 'P', 'C', 'F', 'G', '1' },
+    100u,
+    0u
+};
+
 static uint32_t *g_fb = NULL;
 static uint32_t g_fb_w = 0;
 static uint32_t g_fb_h = 0;
@@ -216,8 +229,10 @@ efi_status EFIAPI efi_main(efi_handle image, efi_system_table *st) {
 
     struct mz_gpt_split_info info;
     memset(&info, 0, sizeof(info));
+    uint32_t target_ios_gib = g_mz_split_cfg.ios_gib;
+    if (target_ios_gib < 80u || target_ios_gib > 350u) target_ios_gib = 100u;
     int rc = mz_gpt_split_userdata_for_unixnu(pri_hdr, pri_ent, bak_hdr, bak_ent,
-                                              lun0_bak_lba, 100u, &info);
+                                              lun0_bak_lba, target_ios_gib, &info);
     if (rc == 1) {
         /* Cyan: already split */
         fill_screen(0xff06b6d4u, 0);
